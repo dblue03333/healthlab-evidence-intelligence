@@ -222,6 +222,7 @@ def test_code_only_build_context_and_no_overwrite(roots, tmp_path):
     assert "worker/scripts/weekly-admin.mjs" in result["files"]
     assert "pipeline/uv.lock" in result["files"]
     assert "pipeline/config/signal_sources.json" in result["files"]
+    assert "pipeline/config/signal_sources_cloud.json" in result["files"]
     package = json.loads((output / "worker/package.json").read_bytes())
     lock = json.loads((output / "worker/package-lock.json").read_bytes())
     assert package["dependencies"]["pg"] == lock["packages"][""]["dependencies"]["pg"]

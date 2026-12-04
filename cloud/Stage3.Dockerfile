@@ -12,6 +12,7 @@ COPY --from=node /build/worker/node_modules/ /opt/healthlab/worker/node_modules/
 COPY python/healthlab/ /opt/healthlab/python/healthlab/
 COPY pipeline/pyproject.toml pipeline/uv.lock /opt/healthlab/
 COPY pipeline/config/signal_sources.json /opt/healthlab/config/signal_sources.json
+COPY pipeline/config/signal_sources_cloud.json /opt/healthlab/config/signal_sources_cloud.json
 COPY worker/ /opt/healthlab/worker/
 ENV PYTHONPATH=/opt/healthlab/python PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
