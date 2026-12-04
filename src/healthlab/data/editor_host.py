@@ -15,9 +15,10 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 from wsgiref.types import StartResponse, WSGIApplication
@@ -37,26 +38,81 @@ logger = logging.getLogger(__name__)
 ROUND = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*")
 WEEKLY = "healthlab-editor-bridge-2"
-RESOLVE = """
+_SELECT_ROUND = """
 SELECT o.stream_id,o.operation_id,o.pins_sha256,o.data,
        m.issue_id,m.dataset_id,r.prepared_id,r.policy_version,r.policy_sha256,
-       r.pipeline_fingerprint,s.snapshot_sha256,r.weekly_context
+       r.pipeline_fingerprint,s.snapshot_sha256,r.weekly_context"""
+_ROUND_JOINS = """
 FROM healthlab_orchestration.operations o
 JOIN healthlab_review.review_round_issues m ON m.issue_id=o.data->>'issue_id'
 JOIN healthlab_review.review_rounds r ON r.round_id=m.round_id AND r.dataset_id=m.dataset_id
 JOIN healthlab_review.review_round_seals s ON s.round_id=r.round_id
+"""
+RESOLVE = (
+    _SELECT_ROUND
+    + _ROUND_JOINS
+    + """
 WHERE m.round_id=%s::uuid AND o.stream_id=ANY(%s::text[]) AND o.data->>'state'='complete'
 LIMIT 2
 """
+)
+RESOLVE_ISSUE = (
+    _SELECT_ROUND
+    + ",m.round_id::text"
+    + _ROUND_JOINS
+    + """
+WHERE m.issue_id=%s AND o.stream_id=%s AND o.data->>'state'='complete'
+LIMIT 2
+"""
+)
 
 
-def resolve(
-    connection: Any, command: JsonObject, streams: tuple[str, ...], package_sha256: str
-) -> JsonObject:
-    """Resolve one completed and sealed round against the configured stream set."""
-    rows = connection.execute(RESOLVE, (command["round_id"], list(streams))).fetchall()
+class RoundError(ValueError):
+    """Stable sealed-round lookup failure."""
+
+
+@dataclass(frozen=True)
+class SealedRound:
+    stream: str
+    operation: str
+    pins: JsonObject
+    issue_id: str
+    dataset_id: str
+    gateway: JsonObject
+
+
+def sealed_round(
+    connection: Any,
+    streams: tuple[str, ...],
+    package_sha256: str,
+    *,
+    selected_round: str | None = None,
+    issue_id: str | None = None,
+) -> SealedRound:
+    """Load the sole completed journal operation bound to a sealed review round."""
+    if selected_round is not None:
+        rows = connection.execute(RESOLVE, (selected_round, list(streams))).fetchall()
+    else:
+        rows = connection.execute(RESOLVE_ISSUE, (issue_id, streams[0])).fetchall()
+    if not rows:
+        raise RoundError("round_not_ready")
     if len(rows) != 1:
-        raise ValueError("editor_round_not_ready")
+        raise RoundError("round_ambiguous")
+    row = rows[0]
+    if selected_round is None:
+        selected_round = row[-1]
+        row = row[:-1]
+    try:
+        return _stored_round(row, streams, package_sha256, selected_round)
+    except RoundError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise RoundError("binding_mismatch") from exc
+
+
+def _stored_round(
+    row: Any, streams: tuple[str, ...], package_sha256: str, selected_round: str
+) -> SealedRound:
     (
         stream,
         op,
@@ -70,39 +126,62 @@ def resolve(
         runtime,
         seal,
         context,
-    ) = rows[0]
-    pins = cast(JsonObject, data["pins"])
+    ) = row
+    pins = data["pins"]
     policy_pin = pins["policy"]
     if (
-        command["schema_version"] != WEEKLY
-        or digest(pins) != pins_sha
-        or pins["package_sha256"] != package_sha256
+        digest(pins) != pins_sha
         or stream not in streams
         or pins["stream"] != stream
         or op != f"weekly-v2:{stream}:{pins['cutoff'][:10]}"
-        or round_id(op) != command["round_id"]
+        or round_id(op) != selected_round
         or data["state"] != "complete"
         or data["issue_id"] != issue
         or data["collection"]["dataset_id"] != dataset
         or data["prepared_id"] != prepared
-        or command["issue_id"] != issue
-        or command["dataset_id"] != dataset
-        or command["prepared_id"] != prepared
-        or command["policy_version"] != version
-        or command["policy_sha256"] != policy
-        or command["pipeline_fingerprint"] != runtime
-        or command["seal_sha256"] != seal
         or set(policy_pin) != {"policy_version", "sha256", "definition"}
         or policy_pin["policy_version"] != version
         or policy_pin["sha256"] != policy
         or digest(policy_pin["definition"]) != policy
-        or command["weekly_context"] != context
         or data["context"] != context
         or context["cycle"]["cycle_id"] != op
         or context["cycle"]["cutoff"] != pins["cutoff"]
     ):
+        raise RoundError("binding_mismatch")
+    if pins["package_sha256"] != package_sha256:
+        raise RoundError("package_mismatch")
+    return SealedRound(
+        stream,
+        op,
+        pins,
+        issue,
+        dataset,
+        {
+            "round_id": selected_round,
+            "prepared_id": prepared,
+            "policy_version": version,
+            "policy_sha256": policy,
+            "pipeline_fingerprint": runtime,
+            "seal_sha256": seal,
+            "weekly_context": context,
+        },
+    )
+
+
+def resolve(
+    connection: Any, command: JsonObject, streams: tuple[str, ...], package_sha256: str
+) -> JsonObject:
+    """Resolve and match a signed editor command against its sealed round."""
+    binding = sealed_round(connection, streams, package_sha256, selected_round=command["round_id"])
+    expected = {
+        **binding.gateway,
+        "issue_id": binding.issue_id,
+        "dataset_id": binding.dataset_id,
+        "schema_version": WEEKLY,
+    }
+    if any(command[key] != value for key, value in expected.items()):
         raise ValueError("editor_round_pin_mismatch")
-    return pins
+    return binding.pins
 
 
 def _reply(start: StartResponse, status: HTTPStatus, code: str) -> list[bytes]:
@@ -118,8 +197,12 @@ def _reply(start: StartResponse, status: HTTPStatus, code: str) -> list[bytes]:
     return [body]
 
 
-def _validate_streams(streams: tuple[str, ...]) -> None:
-    if len(streams) != 2 or len(set(streams)) != 2 or not all(map(STREAM.fullmatch, streams)):
+def validate_streams(streams: tuple[str, ...], count: int) -> None:
+    if (
+        len(streams) != count
+        or len(set(streams)) != count
+        or not all(map(STREAM.fullmatch, streams))
+    ):
         raise ValueError("editor_streams_required")
 
 
@@ -133,7 +216,7 @@ def application(
     now: Callable[[], float] = time.time,
 ) -> WSGIApplication:
     """Authenticate before a lookup and delegate once after the lookup connection closes."""
-    _validate_streams(streams)
+    validate_streams(streams, 2)
     if len(secret) < 32 or not audience or not DIGEST.fullmatch(package_sha256):
         raise ValueError("editor_configuration_required")
 
@@ -304,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "validated_only", "package_sha256": fingerprint}))
             return 0
         streams = tuple(args.stream)
-        _validate_streams(streams)
+        validate_streams(streams, 2)
         configure_logging()
         # Driver diagnostics can include connection parameters and exception text.
         logging.getLogger("psycopg").disabled = True
