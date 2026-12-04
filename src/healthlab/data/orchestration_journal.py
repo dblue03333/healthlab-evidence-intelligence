@@ -163,14 +163,21 @@ class Journal:
             )
         return None
 
-    def complete_attempt(self, attempt: str, result: dict[str, Any]) -> None:
+    def complete_attempt(
+        self, attempt: str, result: dict[str, Any], *, charged_tokens: int, charged_cost: int
+    ) -> None:
         with self.connection.transaction():
             self.fence()
+            row = next((r for r in self.attempts() if r[0] == attempt and r[1] == "started"), None)
+            if row is None or not (1 <= charged_tokens <= row[3] and 1 <= charged_cost <= row[4]):
+                raise OrchestrationError("orchestration_settlement_invalid")
             ref = self.put(canonical(result))
+            # After completion these columns hold the settled charge. The CHECKs require > 0.
             self.connection.execute(
-                "UPDATE healthlab_orchestration.attempts SET status='completed',result_sha256=%s "
+                "UPDATE healthlab_orchestration.attempts SET status='completed',result_sha256=%s,"
+                "reserved_tokens=%s,reserved_cost=%s "
                 "WHERE stream_id=%s AND operation_id=%s AND attempt_id=%s AND status='started'",
-                (ref, self.stream, self.operation, attempt),
+                (ref, charged_tokens, charged_cost, self.stream, self.operation, attempt),
             )
 
 
