@@ -176,3 +176,42 @@ def test_cloud_registry_only_disables_moh_portal() -> None:
     next(source for source in main.sources if source.source_id == "moh_portal").enabled = False
     assert cloud == main
     assert cloud_bytes == main_bytes.replace(b'"enabled": true', b'"enabled": false', 1)
+
+
+def test_weekly_cli_busy_json_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import sys
+
+    from healthlab.data import weekly
+
+    def forbid_send(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Busy collection attempted HTTP")
+
+    monkeypatch.setattr(httpx.Client, "send", forbid_send)
+    registry = Registry(schema_version="signal-registry-3", sources=[source()])
+    stream = "synthetic-weekly"
+    storage = stored_weekly_storage(
+        tmp_path, registry, cycle(NOW, stream), collection_status=None, busy=True
+    )
+    config = tmp_path / "registry.json"
+    config.write_text(registry.model_dump_json())
+    monkeypatch.setattr(weekly, "storage_from_config", lambda _: storage)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "weekly",
+            "--storage-config",
+            str(tmp_path / "unused-storage.json"),
+            "--registry",
+            str(config),
+            "--stream",
+            stream,
+        ],
+    )
+    assert (weekly.main(), json.loads(capsys.readouterr().out)) == (
+        1,
+        {"status": "failed", "error_code": "collection_busy"},
+    )
