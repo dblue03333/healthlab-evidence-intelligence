@@ -7,6 +7,7 @@ import ssl
 from collections.abc import Callable
 from email.mime.multipart import MIMEMultipart
 from pathlib import Path
+from typing import Protocol
 
 from healthlab.common import JsonObject, utc_now, write_text_atomic
 
@@ -21,8 +22,25 @@ def smtp_gmail() -> smtplib.SMTP_SSL:
     return smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30, context=ssl.create_default_context())
 
 
+class DeliveryLedger(Protocol):
+    def read(self) -> JsonObject: ...
+
+    def write(self, ledger: JsonObject) -> None: ...
+
+
+class _FileLedger:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def read(self) -> JsonObject:
+        return json.loads(self.path.read_bytes()) if self.path.exists() else {}
+
+    def write(self, ledger: JsonObject) -> None:
+        write_text_atomic(self.path, json.dumps(ledger, ensure_ascii=False, indent=2))
+
+
 def deliver(
-    ledger_path: Path,
+    ledger_path: Path | DeliveryLedger,
     prepared: list[tuple[MIMEMultipart, str]],
     sender: str,
     app_password: str,
@@ -34,7 +52,8 @@ def deliver(
     connecting, so an interrupted send stays visible for reconciliation.
     """
     smtp_factory = smtp_factory or smtp_gmail
-    ledger = json.loads(ledger_path.read_bytes()) if ledger_path.exists() else {}
+    backend = _FileLedger(ledger_path) if isinstance(ledger_path, Path) else ledger_path
+    ledger = backend.read()
     outcomes = []
     for message, key in prepared:
         previous = ledger.get(key)
@@ -48,7 +67,7 @@ def deliver(
             "started_at": utc_now(),
         }
         ledger[key] = entry
-        write_text_atomic(ledger_path, json.dumps(ledger, ensure_ascii=False, indent=2))
+        backend.write(ledger)
         submitting = False
         connection = None
         try:
@@ -69,7 +88,7 @@ def deliver(
                     pass
         entry["finished_at"] = utc_now()
         # If this write fails, pending is durable and further sends are blocked.
-        write_text_atomic(ledger_path, json.dumps(ledger, ensure_ascii=False, indent=2))
+        backend.write(ledger)
         outcomes.append({"key": key, "status": entry["status"]})
         if entry["status"] != "accepted":
             break  # Stop after auth/transport trouble, retaining unsent recipients.

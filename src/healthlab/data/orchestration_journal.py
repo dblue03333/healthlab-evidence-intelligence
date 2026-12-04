@@ -27,7 +27,7 @@ class Journal:
         self.data: dict[str, Any] = {}
 
     @contextmanager
-    def claim(self, pins: dict[str, Any]) -> Any:
+    def claim(self, pins: dict[str, Any], *, existing_only: bool = False) -> Any:
         c = self.connection
         if not c.autocommit:
             raise OrchestrationError("orchestration_autocommit_required")
@@ -46,21 +46,24 @@ class Journal:
                     (self.stream, self.operation),
                 ).fetchone():
                     raise OrchestrationError("orchestration_reconciliation_required")
-                c.execute(
-                    "INSERT INTO healthlab_orchestration.operations VALUES(%s,%s,%s,%s::jsonb) "
-                    "ON CONFLICT DO NOTHING",
-                    (
-                        self.stream,
-                        self.operation,
-                        digest(pins),
-                        json.dumps({"pins": pins, "state": "claimed", "stores": {}}),
-                    ),
-                )
+                if not existing_only:
+                    c.execute(
+                        "INSERT INTO healthlab_orchestration.operations VALUES(%s,%s,%s,%s::jsonb) "
+                        "ON CONFLICT DO NOTHING",
+                        (
+                            self.stream,
+                            self.operation,
+                            digest(pins),
+                            json.dumps({"pins": pins, "state": "claimed", "stores": {}}),
+                        ),
+                    )
                 row = c.execute(
                     "SELECT pins_sha256,data FROM healthlab_orchestration.operations "
                     "WHERE stream_id=%s AND operation_id=%s",
                     (self.stream, self.operation),
                 ).fetchone()
+                if row is None and existing_only:
+                    raise OrchestrationError("orchestration_operation_missing")
                 if row[0] != digest(pins):
                     raise OrchestrationError("orchestration_configuration_conflict")
                 self.data = row[1]

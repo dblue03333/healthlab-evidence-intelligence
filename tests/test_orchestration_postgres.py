@@ -603,3 +603,231 @@ def test_invalid_request_before_actions(context, change):
     with pytest.raises(OrchestrationError, match="request_invalid"):
         validate_request(r, NOW)
     assert c["calls"]["collect"] == 0 and c["main"].calls == 0
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "crash", "rollback"])
+def test_owner_sender_checkpoints_against_owned_postgres(context, tmp_path, monkeypatch, outcome):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    import psycopg
+
+    from healthlab.data import editor_host, issue_sender
+    from tests.test_editor_host import (
+        AUDIENCE,
+        SECRET,
+        encoded,
+        environ_for,
+        send,
+    )
+    from tests.test_issue_sender import GMAIL, OWNER, Crash
+
+    c = context
+    owner = "editor@example.test"
+    result = c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    connection = c["connection"]
+    connection.execute(
+        "INSERT INTO healthlab_review.review_users VALUES(%s,'editor',true) ON CONFLICT DO NOTHING",
+        (owner,),
+    )
+    seal = digest({})
+    connection.execute(
+        "INSERT INTO healthlab_review.review_round_seals (round_id,actor_email,snapshot,snapshot_sha256,at) "
+        "VALUES(%s,%s,'{}'::jsonb,%s,clock_timestamp())",
+        (result["round_id"], owner, seal),
+    )
+    j = c["coordinator"]().j
+    with j.claim(c["request"]):
+        weekly = j.data["context"]
+    env = {
+        "HEALTHLAB_OWNER_EDITOR_EMAIL": owner,
+        "HEALTHLAB_OWNER_EMAIL": OWNER,
+        "HEALTHLAB_EMAIL_TO": OWNER,
+        "HEALTHLAB_GMAIL_USER": GMAIL,
+        "HEALTHLAB_GMAIL_APP_PASSWORD": "synthetic-only",
+    }
+
+    @contextmanager
+    def connect():
+        with psycopg.connect(
+            c["dsn"], autocommit=True, options="-c synchronous_commit=local"
+        ) as db:
+            yield db
+            assert db.execute("SHOW synchronous_commit").fetchone() == ("local",)
+
+    fallback = "synthetic-fallback"
+    package = c["request"]["package_sha256"]
+    app = editor_host.application(
+        connect,
+        secret=SECRET,
+        audience=AUDIENCE,
+        streams=(c["stream"], fallback),
+        package_sha256=package,
+    )
+    command = {
+        "schema_version": "healthlab-editor-bridge-2",
+        "action": "preview",
+        "actor": owner,
+        "issuer": "https://rapid-thunder-38ca.cloudflareaccess.com",
+        "audience": AUDIENCE,
+        "issue_id": result["issue_id"],
+        "dataset_id": result["dataset_id"],
+        "round_id": result["round_id"],
+        "seal_sha256": seal,
+        "policy_version": c["request"]["policy"]["policy_version"],
+        "policy_sha256": c["request"]["policy"]["sha256"],
+        "pipeline_fingerprint": runs.fingerprint(),
+        "weekly_context": weekly,
+        "prepared_id": result["prepared_id"],
+        "payload": {},
+    }
+
+    def signed(**changes):
+        # The delegated bridge checks the real clock, so sign with the current time.
+        return send(app, environ_for(encoded({**command, **changes}), str(int(time.time()))))
+
+    status, preview = signed()
+    assert status == 200
+    version = preview["expected_version"]
+    assert (
+        signed(
+            action="approve",
+            payload={"expected_version": version, "rationale": "Synthetic review owner approval."},
+        )[0]
+        == 200
+    )
+    shutil.rmtree(c["cache"])
+
+    root = ["--worker-root", str(c["worker"])]
+    select = [
+        *root,
+        "--round-id",
+        result["round_id"],
+        "--stream",
+        c["stream"],
+        "--stream",
+        fallback,
+    ]
+    exact = [*root, "--issue-id", result["issue_id"], "--stream", c["stream"]]
+    send_args = issue_sender._arguments([*select, "send", "--send", "--expected-version", version])
+    status_args = issue_sender._arguments([*exact, "status"])
+    export_args = issue_sender._arguments([*exact, "export"])
+    paths = []
+    real_temporary = issue_sender.TemporaryDirectory
+
+    @contextmanager
+    def temporary(**options):
+        with real_temporary(dir=tmp_path, **options) as path:
+            paths.append(Path(path))
+            yield path
+
+    monkeypatch.setattr(issue_sender, "TemporaryDirectory", temporary)
+
+    def snapshot(db):
+        return db.execute(
+            "SELECT data FROM healthlab_orchestration.operations WHERE stream_id=%s AND operation_id=%s",
+            (c["stream"], c["operation"]),
+        ).fetchone()[0]
+
+    def receipt(db):
+        data = snapshot(db)
+        manifest = data["stores"]["native"]["runs"][result["issue_id"]]
+        sha = manifest["delivery_ledger_sha256"]
+        raw = Journal(db, c["stream"], c["operation"]).read(sha)
+        [entry] = json.loads(raw).values()
+        return manifest["stage"], entry["status"], sha
+
+    def invoke(args, factory):
+        return issue_sender.run(args, env, connect, package, smtp_factory=factory)
+
+    before = snapshot(connection)
+    denied = Mock(side_effect=AssertionError("unexpected SMTP"))
+    assert invoke(status_args, denied)[1]["delivery_state"] == "none"
+    assert invoke(export_args, denied)[1]["recipient"] == OWNER
+    assert snapshot(connection) == before
+    assert all(not path.exists() for path in paths)
+
+    smtp = Mock()
+    smtp.send_message.return_value = {}
+    pending = {}
+    observer = connection
+
+    def smtp_factory():
+        pending["receipt"] = receipt(observer)
+        assert pending["receipt"][:2] == ("draft_ready", "pending")
+        pending["backup"] = backup(observer)
+        assert invoke(send_args, denied) == (5, {"status": "sender_busy"})
+        assert signed() == (503, {"status": "editorial_bridge_unavailable"})
+        other_op = c["operation"].replace("12-11", "12-18")
+        with pytest.raises(OrchestrationError, match="orchestration_busy"):
+            with Journal(observer, c["stream"], other_op).claim(c["request"]):
+                pytest.fail("A distinct weekly operation took the sender's stream lock")
+        if outcome == "crash":
+            raise Crash
+        return smtp
+
+    original_save = DurableRunStore.save
+    captured = {}
+
+    def save(store, manifest):
+        if manifest.get("stage") == "sent":
+            captured["owner"] = store.journal.epoch, store.journal.pid
+            assert store.journal.connection.execute("SHOW synchronous_commit").fetchone() == (
+                "local",
+            )
+            if outcome == "rollback":
+                # The immutable receipt object has already been inserted in this transaction.
+                raise OSError("synthetic final write rollback")
+        return original_save(store, manifest)
+
+    monkeypatch.setattr(DurableRunStore, "save", save)
+    if outcome == "crash":
+        with pytest.raises(Crash):
+            invoke(send_args, smtp_factory)
+    else:
+        code, output = invoke(send_args, smtp_factory)
+        expected = (
+            (0, "delivery_accepted") if outcome == "accepted" else (6, "delivery_commit_uncertain")
+        )
+        assert (code, output["status"]) == expected
+        assert smtp.send_message.call_args.kwargs == {"from_addr": GMAIL, "to_addrs": [OWNER]}
+    final = receipt(observer)
+    assert final[:2] == (
+        ("sent", "accepted") if outcome == "accepted" else ("draft_ready", "pending")
+    )
+    assert all(not path.exists() for path in paths)
+    assert invoke(status_args, denied)[1]["ledger_sha256"] == final[2]
+    assert invoke(send_args, denied)[1]["status"] == (
+        "delivery_already_accepted" if outcome == "accepted" else "delivery_pending"
+    )
+    denied.assert_not_called()
+    if outcome != "crash":
+        stale = Journal(observer, c["stream"], c["operation"])
+        stale.epoch, stale.pid = captured["owner"]
+        stale.data = before
+        with connect() as rival, Journal(rival, c["stream"], c["operation"]).claim(c["request"]):
+            with pytest.raises(psycopg.Error, match="orchestration_owner_lost"):
+                stale.save()
+        assert receipt(observer) == final
+
+    for blob, expected in ((pending["backup"], pending["receipt"]), (backup(observer), final)):
+        # Restore to an empty schema inside a rolled-back transaction on the disposable fixture.
+        with observer.transaction(force_rollback=True):
+            observer.execute("DROP SCHEMA healthlab_orchestration CASCADE")
+            restore(observer, blob)
+            assert receipt(observer) == expected
+
+
+def test_sender_existing_only_claim_never_creates_operation(context):
+    c = context
+    j = c["coordinator"]().j
+    with pytest.raises(OrchestrationError, match="orchestration_operation_missing"):
+        with j.claim(c["request"], existing_only=True):
+            pytest.fail("A missing operation was claimed")
+    assert (
+        not c["connection"]
+        .execute("SELECT 1 FROM healthlab_orchestration.streams WHERE stream_id=%s", (c["stream"],))
+        .fetchone()
+    )
+    with j.claim(c["request"]):
+        assert j.data["state"] == "claimed"
