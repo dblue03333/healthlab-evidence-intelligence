@@ -426,10 +426,11 @@ class Coordinator:
         n = len(w["document_ids"])
         limits = pins["limits"]
         worst = 3 * n + 1
+        # Journal.reserve enforces the money ceiling per call against settled actual usage.
         if (
             worst > limits["calls"]
-            or worst * limits["request_tokens"] > limits["tokens"]
-            or worst * limits["request_cost"] > limits["cost"]
+            or limits["request_tokens"] > limits["tokens"]
+            or limits["request_cost"] > limits["cost"]
             or 2 * n + 1 > 500
         ):
             raise OrchestrationError("orchestration_plan_budget_shortfall")

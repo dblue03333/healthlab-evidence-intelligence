@@ -52,7 +52,17 @@ class BudgetedProvider:
             type(tokens) is not int or tokens < 0 or tokens > limits["request_tokens"]
         ):
             raise OrchestrationError("orchestration_provider_token_violation")
-        j.complete_attempt(attempt, asdict(completion))
+        if tokens is None:
+            charged_tokens = limits["request_tokens"]
+            charged_cost = limits["request_cost"]
+        else:
+            pricing = j.data["pins"]["pricing"]
+            charged_tokens = max(1, tokens)
+            cost_numerator = charged_tokens * pricing["cost_units_per_million_tokens"]
+            charged_cost = min(limits["request_cost"], max(1, -(-cost_numerator // 1_000_000)))
+        j.complete_attempt(
+            attempt, asdict(completion), charged_tokens=charged_tokens, charged_cost=charged_cost
+        )
         self.checkpoint(self.role + "_receipt")
         return completion
 

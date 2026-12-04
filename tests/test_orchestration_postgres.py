@@ -480,6 +480,28 @@ def test_short_budget_dispatches_nothing(context):
     assert c["main"].calls == 0 and c["calls"]["factory"] == 0
 
 
+def test_attempt_settlement_persists_charge_and_receipt(context: dict) -> None:
+    journal = context["coordinator"]().j
+    pins = context["request"]
+    limits = pins["limits"]
+    limits.update(cost=7, request_cost=5, tokens=600_000, request_tokens=500_000)
+    result = {"usage": {"total_tokens": 100_000}}
+
+    with journal.claim(pins):
+        assert journal.reserve("first", limits) is None
+        with pytest.raises(OrchestrationError, match="^orchestration_settlement_invalid$"):
+            journal.complete_attempt("first", result, charged_tokens=100_000, charged_cost=6)
+        assert journal.attempts() == [("first", "started", None, 500_000, 5)]
+
+        journal.complete_attempt("first", result, charged_tokens=100_000, charged_cost=2)
+
+    with journal.claim(pins):
+        receipt = journal.reserve("first", limits)
+        assert receipt is not None and journal.read(receipt) == canonical(result)
+        assert journal.attempts() == [("first", "completed", receipt, 100_000, 2)]
+        assert journal.reserve("second", limits) is None
+
+
 def test_open_supervision_incident_blocks_before_model(context):
     c = context
     from healthlab.data.datasets import read_dataset

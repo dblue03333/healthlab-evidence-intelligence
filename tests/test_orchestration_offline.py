@@ -4,17 +4,22 @@ import hashlib
 import json
 import os
 import socket
+import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from healthlab.common import JsonObject
-from healthlab.data import orchestration_runtime
-from healthlab.data.orchestration import package_manifest
+from healthlab.data import orchestration, orchestration_runtime
+from healthlab.data.orchestration import Coordinator, package_manifest
+from healthlab.data.orchestration_journal import Journal, OrchestrationError
+from healthlab.data.orchestration_provider import BudgetedProvider
 from healthlab.data.orchestration_runtime import main
 from healthlab.data.weekly_context import cycle, digest
-from healthlab.provider import FakeProvider
+from healthlab.provider import Completion, FakeProvider
 from healthlab.signal.contracts import Registry
 from healthlab.signal.storage import CollectionStorage
 from scripts.stage3_context import create_context
@@ -245,3 +250,132 @@ def test_weekly_prompt_bytes_survive_jsonb_map_reordering(tmp_path):
     first, _ = messages("classify", records[0], question, version=WEEKLY_VERSION)
     second, _ = messages("classify", records[0], reordered, version=WEEKLY_VERSION)
     assert first == second
+
+
+@pytest.fixture
+def budget_journal(monkeypatch: pytest.MonkeyPatch) -> Journal:
+    # Stub persistence while exercising both real Journal budget methods.
+    rows: dict[str, tuple[str, str, str | None, int, int]] = {}
+    cursor = Mock()
+    cursor.fetchall.side_effect = lambda: list(rows.values())
+
+    def execute(query: str, params: tuple) -> Mock | None:
+        if query.startswith("SELECT attempt_id"):
+            return cursor
+        if query.startswith("INSERT INTO healthlab_orchestration.attempts"):
+            _, _, attempt, tokens, cost = params
+            rows[attempt] = (attempt, "started", None, tokens, cost)
+        elif query.startswith("UPDATE healthlab_orchestration.attempts"):
+            ref, tokens, cost, _, _, attempt = params
+            assert rows[attempt][1] == "started"
+            rows[attempt] = (attempt, "completed", ref, tokens, cost)
+        else:
+            pytest.fail(f"Unexpected journal query: {query}")
+        return None
+
+    connection = Mock()
+    connection.transaction.side_effect = nullcontext
+    connection.execute.side_effect = execute
+    journal = Journal(connection, "synthetic", "weekly")
+    monkeypatch.setattr(journal, "fence", Mock())
+    monkeypatch.setattr(journal, "put", Mock(return_value="receipt"))
+    journal.data = {
+        "expires_at": time.time() + 3600,
+        "pins": {
+            "limits": {
+                "calls": 10,
+                "tokens": 5_000_000,
+                "cost": 10,
+                "request_tokens": 500_000,
+                "request_cost": 5,
+            },
+            "pricing": {"cost_units_per_million_tokens": 10},
+        },
+    }
+    return journal
+
+
+@pytest.mark.parametrize(
+    ("usage", "charge"),
+    [
+        pytest.param({"total_tokens": 100_001}, (100_001, 2), id="round-up"),
+        pytest.param({"total_tokens": 0}, (1, 1), id="minimum-charge"),
+        pytest.param({}, (500_000, 5), id="missing-usage"),
+    ],
+)
+def test_attempt_settlement(budget_journal: Journal, usage: dict, charge: tuple[int, int]) -> None:
+    provider = FakeProvider([Completion("{}", "fake-test", "stop", usage)])
+    model = BudgetedProvider(budget_journal, provider, "main")
+
+    def audit(_info: JsonObject, _content: bytes | None) -> None:
+        assert [row[1:] for row in budget_journal.attempts()] == [("started", None, 500_000, 5)]
+
+    model.complete_json([], audit, schema={"type": "object", "additionalProperties": False})
+    assert [row[1:] for row in budget_journal.attempts()] == [("completed", "receipt", *charge)]
+
+
+def test_cost_ceiling_uses_settled_charges(budget_journal: Journal) -> None:
+    provider = FakeProvider(
+        [
+            Completion("{}", "fake-test", "stop", {"total_tokens": tokens})
+            for tokens in (100_001, 100_001, 10, 500_000)
+        ]
+    )
+    model = BudgetedProvider(budget_journal, provider, "main")
+    schema = {"type": "object", "additionalProperties": False}
+
+    # A cost of 10 fits only two worst-case reservations. Three cheap calls leave
+    # exactly enough for one more reservation, which then consumes the balance.
+    for index in range(4):
+        model.complete_json(
+            [{"role": "user", "content": str(index)}], lambda *_: None, schema=schema
+        )
+    assert [row[4] for row in budget_journal.attempts()] == [2, 2, 1, 5]
+    with pytest.raises(OrchestrationError, match="^orchestration_budget_exceeded$"):
+        model.complete_json(
+            [{"role": "user", "content": "blocked"}], lambda *_: None, schema=schema
+        )
+    assert provider.calls == 4
+    assert len(budget_journal.attempts()) == 4
+
+
+@pytest.mark.parametrize(("tokens", "cost"), [(500_001, 5), (500_000, 6), (0, 5), (500_000, 0)])
+def test_invalid_settlement_preserves_reservation(
+    budget_journal: Journal, tokens: int, cost: int
+) -> None:
+    budget_journal.reserve("attempt", budget_journal.data["pins"]["limits"])
+    with pytest.raises(OrchestrationError, match="^orchestration_settlement_invalid$"):
+        budget_journal.complete_attempt("attempt", {}, charged_tokens=tokens, charged_cost=cost)
+    assert budget_journal.attempts() == [("attempt", "started", None, 500_000, 5)]
+
+
+@pytest.mark.parametrize(
+    ("limits", "allowed"),
+    [
+        pytest.param({"tokens": 500_000, "cost": 5}, True, id="one-reservation-fits"),
+        pytest.param({"calls": 9}, False, id="too-few-calls"),
+        pytest.param({"cost": 4}, False, id="cost-below-one-reservation"),
+        pytest.param({"tokens": 499_999}, False, id="tokens-below-one-reservation"),
+    ],
+)
+def test_editorial_budget_preflight(
+    budget_journal: Journal,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    limits: dict[str, int],
+    allowed: bool,
+) -> None:
+    budget_journal.data["pins"]["limits"].update(limits)
+    budget_journal.data.update(editorial_complete=True, issue_id="synthetic-issue")
+    coordinator = Coordinator(budget_journal, tmp_path, Mock(), Mock(), Mock(), Mock())
+    source, native, load_issue = Mock(), Mock(), Mock()
+    monkeypatch.setattr(orchestration.issue, "load_issue", load_issue)
+    weekly = {"document_ids": ["a", "b", "c"]}
+
+    if allowed:
+        coordinator.editorial(source, native, weekly, "synthetic-prepared")
+        load_issue.assert_called_once_with(native, "synthetic-issue")
+    else:
+        with pytest.raises(OrchestrationError, match="^orchestration_plan_budget_shortfall$"):
+            coordinator.editorial(source, native, weekly, "synthetic-prepared")
+        load_issue.assert_not_called()
