@@ -250,12 +250,17 @@ def test_the_recall_check_is_outside_the_editorial_runtime_fingerprint():
         assert name not in editorial_runs._RUNTIME_FILES
 
 
-def test_recall_provider_uses_glm_with_provider_default_thinking(monkeypatch):
+@pytest.mark.parametrize("model", [None, "GLM-5.2"])
+def test_recall_provider_uses_glm_with_provider_default_thinking(monkeypatch, tmp_path, model):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FPT_API_KEY", "test-key")
     monkeypatch.delenv("HEALTHLAB_RECALL_MODEL", raising=False)
+    if model is not None:
+        monkeypatch.setenv("HEALTHLAB_RECALL_MODEL", model)
     provider = recall.recall_provider()
     try:
         identity = provider.identity()
-        assert identity["model"] == "GLM-5.2" and identity["request_options"] == {}
+        assert identity["model"] == (model or "GLM-5.3-Flash")
+        assert identity["request_options"] == {}
     finally:
         provider.close()

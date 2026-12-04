@@ -124,6 +124,11 @@ def evidence_packet(store: RunStore, run_id: str) -> JsonObject:
                         title=row["title"],
                         raw_sha256=row["raw_sha256"],
                         **f,
+                        **(
+                            {"weekly_article": row["weekly_article"]}
+                            if "weekly_article" in row
+                            else {}
+                        ),
                         **({"review_flags": flagged[index]} if flagged is not None else {}),
                         **(
                             {

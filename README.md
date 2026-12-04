@@ -47,6 +47,8 @@ configured model provider. Put runtime credentials in a local `.env` using
 - [config](config) contains source registries and storage examples.
 - [tests](tests) and [scripts/ci_checks.py](scripts/ci_checks.py) contain the offline checks
   (ruff lint, ruff format and pytest, the same steps as the CI offline job).
+- [Private editor bridge](src/healthlab/editorial/review_bridge.py) provides the offline adapter
+  that reuses issue revision and approval checks for the separate review Worker.
 - [Dockerfile](Dockerfile) packages the batch worker. [GitHub Actions](.github/workflows/ci.yml)
   runs lint, offline tests, disposable PostgreSQL tests and a container smoke test.
 

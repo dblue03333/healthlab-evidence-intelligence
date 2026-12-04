@@ -18,7 +18,12 @@ SCHEMA = {"type": "object", "properties": {}, "required": [], "additionalPropert
 
 @pytest.mark.parametrize("mode", ["disabled", "enabled", "provider_default"])
 @pytest.mark.parametrize("method", ["complete", "complete_json", "complete_json_object"])
-def test_configured_request_mode_matches_wire_audit_and_identity(mode, method):
+@pytest.mark.parametrize("model", [None, "DeepSeek-V4-Flash"])
+def test_configured_request_mode_matches_wire_audit_and_identity(monkeypatch, mode, method, model):
+    monkeypatch.delenv("FPT_MODEL_NAME", raising=False)
+    if model is not None:
+        monkeypatch.setenv("FPT_MODEL_NAME", model)
+    expected_model = model or "DeepSeek-V4.1-Flash"
     seen, events = [], []
 
     def handler(request):
@@ -26,7 +31,7 @@ def test_configured_request_mode_matches_wire_audit_and_identity(mode, method):
         return httpx.Response(
             200,
             json={
-                "model": "DeepSeek-V4-Flash",
+                "model": expected_model,
                 "usage": {"total_tokens": 10},
                 "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
             },
@@ -43,6 +48,7 @@ def test_configured_request_mode_matches_wire_audit_and_identity(mode, method):
     assert ("thinking" in seen[0]) == bool(options)
     assert provider.identity()["request_options"] == events[0][0]["request_options"] == options
     assert provider.identity()["adapter_version"] == "fpt-chat-2"
+    assert seen[0]["model"] == provider.identity()["model"] == result.actual_model == expected_model
     assert result.content == "{}" and len(seen) == len(events) == 1
     assert "fixture-secret" not in (
         json.dumps(provider.identity()) + json.dumps(events[0][0]) + events[0][1].decode()

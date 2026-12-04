@@ -3,15 +3,20 @@
 import copy
 import os
 import uuid
+from datetime import date, datetime
 
 import pytest
 
+from healthlab.data.weekly import run_friday, run_weekly
 from healthlab.models import IngestionError
 from healthlab.signal.backup import export_collection
 from healthlab.signal.cloud_storage import PostgresCollectionState, import_bundle
 from healthlab.signal.collection import collect, load_documents, resume_collection
 from healthlab.signal.storage import CollectionStorage
 from healthlab.store import RunStore
+from tests.test_data_pilot import registry as pilot_registry
+from tests.test_signal_discovery import article as dated_article
+from tests.test_signal_discovery import card
 from tests.test_signal_html_sources import article
 from tests.test_signal_recovery import (
     DATES,
@@ -35,6 +40,39 @@ def state_for(namespace=None, location="gs://test-bucket/healthlab/signal"):
     state = PostgresCollectionState(DSN, namespace or "test_" + uuid.uuid4().hex, location)
     state.initialize()
     return state
+
+
+def test_weekly_resumes_using_shared_state_and_reuses_the_dataset():
+    objects = MemoryObjects()
+    state = state_for()
+    contender = PostgresCollectionState(DSN, state.namespace, state.object_location)
+    today = date(2026, 10, 19)
+    requests = []
+
+    def handle(request):
+        path = request.url.path
+        requests.append(path)
+        if path == "/news":
+            with pytest.raises(IngestionError) as busy, contender.runner_lock():
+                pytest.fail("Weekly runs must not overlap")
+            assert busy.value.code == "collection_busy"
+            return ok(card("a") + card("b"))
+        if path.endswith("/b") and requests.count(path) == 1:
+            raise KeyboardInterrupt("Synthetic interruption")
+        return ok(dated_article())
+
+    with client_for(handle) as client:
+        with pytest.raises(KeyboardInterrupt):
+            run_weekly(
+                CollectionStorage(objects, state), pilot_registry(), today=today, client=client
+            )
+        storage = CollectionStorage(objects, contender)
+        resumed = run_weekly(storage, pilot_registry(), today=today, client=client)
+        reused = run_weekly(storage, pilot_registry(), today=today, client=client)
+    assert resumed["status"] == "ready" and resumed["documents"] == 2
+    assert resumed["dataset_id"] == reused["dataset_id"] and reused["reused"]
+    assert requests == ["/news", "/article/a", "/article/b", "/article/b"]
+    assert len(state.list_runs("signal_collection")) == len(state.list_runs("signal_dataset")) == 1
 
 
 def test_real_postgres_commit_rollback_shared_lock_and_binding():
@@ -176,3 +214,87 @@ def test_real_postgres_silver_v2_preserves_displayed_date_through_replay_and_exp
     assert row["selection_date_evidence"][0]["raw_sha256"] == row["raw_sha256"]
     export_dataset(storage, result["dataset_id"], tmp_path / "v2-export")
     assert verify_export(tmp_path / "v2-export")["verified"]
+
+
+def test_writer_keepalive_pings_do_not_disturb_concurrent_commits():
+    import time
+
+    state = PostgresCollectionState(
+        DSN,
+        "test_" + uuid.uuid4().hex,
+        "gs://test-bucket/healthlab/signal",
+        keepalive_seconds=0.001,
+    )
+    state.initialize()
+    with state.lock():
+        run = state.new("signal_collection", {})
+        deadline = time.monotonic() + 1
+        count = 0
+        while time.monotonic() < deadline:
+            count += 1
+            run["stage"] = f"step-{count}"
+            state.commit(run, {"doc": {"snapshot_id": f"{count:064x}"}})
+        assert state.load(run["run_id"])["stage"] == f"step-{count}"
+    with state.lock():
+        assert state.load_index() == {"doc": {"snapshot_id": f"{count:064x}"}}
+
+
+def test_friday_retry_retains_cutoff_lineage_lock_and_original_dataset():
+    objects = MemoryObjects()
+    state = state_for()
+    contender = PostgresCollectionState(DSN, state.namespace, state.object_location)
+    cutoff = datetime.fromisoformat("2026-10-16T17:00:00+07:00")
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.path)
+        if request.url.path == "/news":
+            with pytest.raises(IngestionError) as busy, contender.runner_lock():
+                pytest.fail("Friday runner must hold the shared lock")
+            assert busy.value.code == "collection_busy"
+            return ok(card("a") + card("b"))
+        if request.url.path.endswith("/b") and requests.count(request.url.path) == 1:
+            raise KeyboardInterrupt("Synthetic interruption")
+        return ok(dated_article())
+
+    storage = CollectionStorage(objects, state)
+    with client_for(handle) as client:
+        with pytest.raises(ValueError):
+            run_friday(
+                storage,
+                pilot_registry(),
+                now=cutoff.replace(hour=16),
+                stream_id="synthetic-weekly",
+                cutoff=cutoff,
+                client=client,
+            )
+        assert state.list_runs("signal_collection") == []
+        with pytest.raises(KeyboardInterrupt):
+            run_friday(
+                storage, pilot_registry(), now=cutoff, stream_id="synthetic-weekly", client=client
+            )
+        resumed = run_friday(
+            storage,
+            pilot_registry(),
+            now=cutoff.replace(day=30),
+            cutoff=cutoff,
+            stream_id="synthetic-weekly",
+            client=client,
+        )
+        reused = run_friday(
+            storage,
+            pilot_registry(),
+            now=cutoff.replace(day=30),
+            cutoff=cutoff,
+            stream_id="synthetic-weekly",
+            client=client,
+        )
+        changed = pilot_registry().model_copy(deep=True)
+        changed.sources[0].organization = "Changed synthetic configuration"
+        with pytest.raises(IngestionError) as conflict:
+            run_friday(storage, changed, now=cutoff, stream_id="synthetic-weekly", client=client)
+        assert conflict.value.code == "weekly_lineage"
+    assert reused["dataset_id"] == resumed["dataset_id"] and reused["reused"]
+    assert reused["weekly_cycle"]["cutoff"] == "2026-10-16T17:00:00+07:00"
+    assert requests == ["/news", "/article/a", "/article/b", "/article/b"]
+    assert len(state.list_runs("signal_collection")) == len(state.list_runs("signal_dataset")) == 1

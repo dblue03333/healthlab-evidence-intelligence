@@ -73,6 +73,7 @@ DATE_POLICY_VERSIONS = {
     "gold-editorial-17",
     "gold-editorial-18",
     "gold-editorial-19",
+    "gold-editorial-20",
 }
 YEAR_INFERENCE_MAX_DAYS = 30
 INFERRED_YEAR_BASIS = "inferred_from_publication_year"
