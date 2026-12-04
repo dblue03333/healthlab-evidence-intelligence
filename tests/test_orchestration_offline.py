@@ -219,6 +219,10 @@ def test_code_only_build_context_and_no_overwrite(roots, tmp_path):
     result = create_context(root, worker, output, {})
     assert result["status"] == "context_only_no_image_built" and len(result["unresolved"]) == 2
     assert "python/healthlab/data/orchestration_schema.sql" in result["files"]
+    host_digest = result["files"]["python/healthlab/data/editor_host.py"]
+    manifest = package_manifest(worker)
+    assert manifest["files"]["pipeline/data/editor_host.py"] == host_digest
+    assert manifest["sha256"] == digest(manifest["files"])
     assert "worker/scripts/weekly-admin.mjs" in result["files"]
     assert "pipeline/uv.lock" in result["files"]
     assert "pipeline/config/signal_sources.json" in result["files"]

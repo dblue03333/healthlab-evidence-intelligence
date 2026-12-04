@@ -41,6 +41,65 @@ def _closed(value: Any, required: set[str], optional: set[str] | None = None) ->
     return value
 
 
+def verify_envelope(
+    raw: bytes, timestamp: str, signature: str, *, secret: bytes, now: Callable[[], float]
+) -> None:
+    """Verify the exact received bytes before decoding or dispatch."""
+    if len(raw) > MAX_BODY:
+        raise BridgeError("invalid_request", 413)
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(now() - int(timestamp)) > 60:
+        raise BridgeError("bridge_forbidden", 403)
+    expected = hmac.new(secret, timestamp.encode() + b"\n" + raw, hashlib.sha256)
+    if not hmac.compare_digest(expected.hexdigest(), signature):
+        raise BridgeError("bridge_forbidden", 403)
+
+
+def validate_command(
+    command: Any, *, audience: str, bindings: Mapping[str, str] | None
+) -> JsonObject:
+    """Check the signed envelope, using bindings when round authority is available."""
+    command = _closed(
+        command,
+        {
+            "schema_version",
+            "action",
+            "actor",
+            "issuer",
+            "audience",
+            "issue_id",
+            "dataset_id",
+            "round_id",
+            "seal_sha256",
+            "policy_version",
+            "policy_sha256",
+            "pipeline_fingerprint",
+            "payload",
+        },
+        {"weekly_context", "prepared_id"},
+    )
+    if (
+        command["schema_version"] not in {"healthlab-editor-bridge-1", "healthlab-editor-bridge-2"}
+        or command["issuer"] != ISSUER
+        or command["audience"] != audience
+        or not isinstance(command["actor"], str)
+        or not re.fullmatch(r"[^\s@]+@[^\s@]+", command["actor"])
+        or command["actor"] != command["actor"].strip().lower()
+        or not isinstance(command["issue_id"], str)
+        or not re.fullmatch(r"[a-f0-9]{32}", command["issue_id"])
+        or not isinstance(command["round_id"], str)
+        or (bindings is not None and bindings.get(command["round_id"]) != command["issue_id"])
+    ):
+        raise BridgeError("bridge_forbidden", 403)
+    for key in ("dataset_id", "seal_sha256", "policy_sha256", "pipeline_fingerprint"):
+        if not isinstance(command[key], str) or not re.fullmatch(r"[a-f0-9]{64}", command[key]):
+            raise BridgeError("invalid_request")
+    if not isinstance(command["policy_version"], str) or not re.fullmatch(
+        r"review-policy-[1-9][0-9]*", command["policy_version"]
+    ):
+        raise BridgeError("invalid_request")
+    return command
+
+
 class EditorialBridge:
     def __init__(
         self,
@@ -112,55 +171,10 @@ class EditorialBridge:
         try:
             if not self.enabled:
                 raise BridgeError("editorial_bridge_disabled", 503)
-            if len(raw) > MAX_BODY:
-                raise BridgeError("invalid_request", 413)
-            if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(self.now() - int(timestamp)) > 60:
-                raise BridgeError("bridge_forbidden", 403)
-            expected = hmac.new(self.secret, timestamp.encode() + b"\n" + raw, hashlib.sha256)
-            if not hmac.compare_digest(expected.hexdigest(), signature):
-                raise BridgeError("bridge_forbidden", 403)
-            command = _closed(
-                json.loads(raw),
-                {
-                    "schema_version",
-                    "action",
-                    "actor",
-                    "issuer",
-                    "audience",
-                    "issue_id",
-                    "dataset_id",
-                    "round_id",
-                    "seal_sha256",
-                    "policy_version",
-                    "policy_sha256",
-                    "pipeline_fingerprint",
-                    "payload",
-                },
-                {"weekly_context", "prepared_id"},
+            verify_envelope(raw, timestamp, signature, secret=self.secret, now=self.now)
+            command = validate_command(
+                json.loads(raw), audience=self.audience, bindings=self.bindings
             )
-            if (
-                command["schema_version"]
-                not in {"healthlab-editor-bridge-1", "healthlab-editor-bridge-2"}
-                or command["issuer"] != ISSUER
-                or command["audience"] != self.audience
-                or not isinstance(command["actor"], str)
-                or not re.fullmatch(r"[^\s@]+@[^\s@]+", command["actor"])
-                or command["actor"] != command["actor"].strip().lower()
-                or not isinstance(command["issue_id"], str)
-                or not re.fullmatch(r"[a-f0-9]{32}", command["issue_id"])
-                or not isinstance(command["round_id"], str)
-                or self.bindings.get(command["round_id"]) != command["issue_id"]
-            ):
-                raise BridgeError("bridge_forbidden", 403)
-            for key in ("dataset_id", "seal_sha256", "policy_sha256", "pipeline_fingerprint"):
-                if not isinstance(command[key], str) or not re.fullmatch(
-                    r"[a-f0-9]{64}", command[key]
-                ):
-                    raise BridgeError("invalid_request")
-            if not isinstance(command["policy_version"], str) or not re.fullmatch(
-                r"review-policy-[1-9][0-9]*", command["policy_version"]
-            ):
-                raise BridgeError("invalid_request")
             return 200, self._execute(command)
         except native.IssueVersionConflict:
             return 409, {"status": "revision_conflict"}
