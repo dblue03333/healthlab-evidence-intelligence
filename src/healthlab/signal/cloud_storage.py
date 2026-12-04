@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Event, Thread, get_ident
 from typing import Any
 
-from healthlab.common import utc_now
+from healthlab.common import JsonObject, utc_now
 from healthlab.models import MANIFEST_VERSION, IngestionError
 from healthlab.signal.storage import CollectionStorage
 from healthlab.store import json_bytes
@@ -53,7 +53,7 @@ class GCSObjectStore:
         self.not_found = NotFound
         self.precondition_failed = PreconditionFailed
 
-    def _blob(self, digest: str):
+    def _blob(self, digest: str) -> Any:
         if not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise IngestionError("invalid_reference", "Invalid object digest")
         return self.bucket.blob(f"{self.prefix}/objects/{digest}")
@@ -90,8 +90,13 @@ class GCSObjectStore:
 
 class PostgresCollectionState:
     def __init__(
-        self, dsn, namespace, object_location, *, keepalive_seconds=WRITER_KEEPALIVE_SECONDS
-    ):
+        self,
+        dsn: str,
+        namespace: str,
+        object_location: str,
+        *,
+        keepalive_seconds: float = WRITER_KEEPALIVE_SECONDS,
+    ) -> None:
         import psycopg
 
         if not re.fullmatch(r"[a-z0-9_-]{1,64}", namespace):
@@ -101,23 +106,23 @@ class PostgresCollectionState:
         self.object_location = object_location
         self.keepalive_seconds = keepalive_seconds
         self.driver = psycopg
-        self.connection = None
+        self.connection: Any = None
         self._runner_thread: int | None = None
         self.lock_key = int.from_bytes(
             hashlib.sha256(namespace.encode()).digest()[:8], "big", signed=True
         )
 
     @contextmanager
-    def _safe_database(self):
+    def _safe_database(self) -> Iterator[None]:
         try:
             yield
         except self.driver.Error as exc:
             raise IngestionError("cloud_state_io", "PostgreSQL operation failed") from exc
 
-    def _connect(self):
+    def _connect(self) -> Any:
         return self.driver.connect(self.dsn, autocommit=True, connect_timeout=10)
 
-    def list_runs(self, mode):
+    def list_runs(self, mode: str) -> list[str]:
         with self._safe_database(), self._connect() as connection:
             self._check_schema(connection)
             return [
@@ -129,7 +134,7 @@ class PostgresCollectionState:
                 )
             ]
 
-    def _check_schema(self, connection):
+    def _check_schema(self, connection: Any) -> None:
         row = connection.execute(
             "SELECT schema_version, object_location FROM healthlab_signal_storage WHERE namespace=%s",
             (self.namespace,),
@@ -138,7 +143,7 @@ class PostgresCollectionState:
             raise IngestionError("cloud_schema", "Initialize the matching storage namespace first")
 
     @contextmanager
-    def lock(self):
+    def lock(self) -> Iterator[None]:
         if self._runner_thread == get_ident():
             yield
             return
@@ -202,7 +207,7 @@ class PostgresCollectionState:
             finally:
                 self._runner_thread = None
 
-    def initialize(self):
+    def initialize(self) -> None:
         """Explicit, additive schema bootstrap. Never called by collect()."""
         with self._safe_database(), self._connect() as connection:
             with connection.transaction():
@@ -216,13 +221,13 @@ class PostgresCollectionState:
                 )
                 self._check_schema(connection)
 
-    def _writer(self):
+    def _writer(self) -> Any:
         if self.connection is None:
             raise ValueError("State mutations require the writer lock")
         return self.connection
 
-    def new(self, mode, question):
-        run = {
+    def new(self, mode: str, question: Any) -> JsonObject:
+        run: JsonObject = {
             "manifest_version": MANIFEST_VERSION,
             "parser_version": "pending",
             "run_id": uuid.uuid4().hex,
@@ -243,7 +248,7 @@ class PostgresCollectionState:
             )
         return run
 
-    def load(self, run_id):
+    def load(self, run_id: str) -> JsonObject:
         if not re.fullmatch(r"[a-f0-9]{32}", run_id):
             raise IngestionError("invalid_run_id", "Invalid run ID")
         with self._safe_database():
@@ -261,12 +266,12 @@ class PostgresCollectionState:
                     ).fetchone()
         if row is None:
             raise IngestionError("invalid_run", "Run not found")
-        run = row[0]
+        run: JsonObject = row[0]
         if run.get("run_id") != run_id or run.get("manifest_version") != MANIFEST_VERSION:
             raise IngestionError("invalid_run", "Run identity/version mismatch")
         return run
 
-    def save(self, run):
+    def save(self, run: JsonObject) -> None:
         with self._safe_database():
             result = self._writer().execute(
                 "UPDATE healthlab_signal_runs SET manifest=%s::jsonb WHERE namespace=%s AND run_id=%s",
@@ -275,7 +280,7 @@ class PostgresCollectionState:
             if result.rowcount != 1:
                 raise IngestionError("invalid_run", "Cannot update missing run")
 
-    def load_index(self):
+    def load_index(self) -> dict[str, JsonObject]:
         with self._safe_database():
             rows = (
                 self._writer()
@@ -287,7 +292,7 @@ class PostgresCollectionState:
             )
             return dict(rows)
 
-    def commit(self, run, index):
+    def commit(self, run: JsonObject, index: dict[str, JsonObject]) -> None:
         with self._safe_database(), self._writer().transaction():
             self.save(run)
             with self._writer().cursor() as cursor:
@@ -300,7 +305,7 @@ class PostgresCollectionState:
                     ],
                 )
 
-    def install(self, run, index):
+    def install(self, run: JsonObject, index: dict[str, JsonObject]) -> None:
         """Import an exact run and merge its index in one transaction, without overwrite."""
         with self._safe_database(), self._writer().transaction():
             found = (
@@ -326,7 +331,7 @@ class PostgresCollectionState:
             self.commit(run, current)
 
 
-def import_bundle(storage, directory):
+def import_bundle(storage: CollectionStorage, directory: str | Path) -> JsonObject:
     """Verify locally, upload/verify all objects, then atomically publish PG state."""
     from pathlib import Path
 
@@ -337,8 +342,10 @@ def import_bundle(storage, directory):
     directory = Path(directory)
     inventory = verify_bundle(directory)
     bundle = json.loads((directory / "bundle.json").read_bytes())
-    run = json.loads((directory / "runs" / inventory["run_id"] / "manifest.json").read_bytes())
-    index = json.loads((directory / "signal-index.json").read_bytes())
+    run: JsonObject = json.loads(
+        (directory / "runs" / inventory["run_id"] / "manifest.json").read_bytes()
+    )
+    index: dict[str, JsonObject] = json.loads((directory / "signal-index.json").read_bytes())
     with storage.state.lock():
         for digest in bundle["objects"]:
             content = (directory / "objects" / digest).read_bytes()
@@ -348,7 +355,9 @@ def import_bundle(storage, directory):
     return {"run_id": run["run_id"], "objects": len(bundle["objects"]), "verified": True}
 
 
-def cloud_collection_storage(dsn, bucket_name, *, prefix="healthlab/signal", namespace="signal"):
+def cloud_collection_storage(
+    dsn: str, bucket_name: str, *, prefix: str = "healthlab/signal", namespace: str = "signal"
+) -> CollectionStorage:
     try:
         import psycopg  # noqa: F401
         from google.cloud import storage
@@ -364,7 +373,7 @@ def cloud_collection_storage(dsn, bucket_name, *, prefix="healthlab/signal", nam
     return CollectionStorage(objects, state)
 
 
-def storage_from_config(path: Path):
+def storage_from_config(path: Path) -> Any:
     import os
 
     from pydantic import Field
