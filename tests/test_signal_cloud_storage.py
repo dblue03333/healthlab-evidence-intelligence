@@ -116,3 +116,52 @@ def test_cloud_artifact_failure_leaves_collection_resumable_instead_of_marking_a
             )
     run = local.load(next((tmp_path / "runs").iterdir()).name)
     assert run["status"] == "running" and not run["source_checks"][0].get("committed")
+
+
+class FakeDriverError(Exception):
+    pass
+
+
+class FakeLockConnection:
+    def __init__(self, location):
+        self.location = location
+        self.closed = False
+        self.pings = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+    def execute(self, sql, params=None):
+        if sql == "SELECT 1":
+            self.pings += 1
+            row = (1,)
+        elif "pg_try_advisory_lock" in sql:
+            row = (True,)
+        else:
+            row = (1, self.location)
+        return type("Cursor", (), {"fetchone": lambda self: row})()
+
+
+def test_writer_lock_pings_its_session_until_release():
+    pytest.importorskip("psycopg")
+    import time
+
+    from healthlab.signal.cloud_storage import PostgresCollectionState
+
+    location = "gs://bucket/objects"
+    connection = FakeLockConnection(location)
+    state = PostgresCollectionState("postgresql://unused", "ns", location, keepalive_seconds=0.01)
+    state.driver = type(
+        "Driver", (), {"Error": FakeDriverError, "connect": lambda *a, **k: connection}
+    )
+    with state.lock():
+        deadline = time.monotonic() + 2
+        while connection.pings < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert connection.pings >= 3
+    pings_at_release = connection.pings
+    time.sleep(0.05)
+    assert connection.pings == pings_at_release

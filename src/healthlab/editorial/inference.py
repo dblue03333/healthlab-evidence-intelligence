@@ -13,6 +13,7 @@ from healthlab.editorial.contracts import (
     canonical_proposal,
     passage_inputs,
     resolve_reference_ids,
+    validate_weekly_claims,
 )
 from healthlab.editorial.prompts import messages
 from healthlab.editorial.report import export_report
@@ -118,6 +119,7 @@ def run_calls(
                         for claim in section["facts"]:
                             if not set(claim["evidence_ids"]) <= allowed:
                                 raise ValueError("Unknown draft evidence reference")
+                    validate_weekly_claims(result, evidence)
                 job.update(result_sha256=store.put(json_bytes(result)), status="completed")
             except BaseException as exc:
                 job.update(

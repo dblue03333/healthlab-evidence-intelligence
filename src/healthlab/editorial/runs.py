@@ -14,6 +14,7 @@ from healthlab.editorial.contracts import (
     MAX_BODY_CHARS,
     READ_VERSIONS,
     VERSION,
+    WEEKLY_VERSION,
     canonical_proposal,
     passage_inputs,
     passage_policy,
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 # Bind every module in the editorial workflow and its versioned dependencies.
 _RUNTIME_FILES = (
+    "data/weekly_context.py",
     "editorial/__init__.py",
     "editorial/__main__.py",
     "editorial/cli.py",
@@ -59,14 +61,50 @@ def fingerprint() -> str:
 
 
 def is_current_run(run: JsonObject) -> bool:
-    return run.get("version") == VERSION and run["runtime_sha256"] == fingerprint()
+    return (
+        run.get("version") in {VERSION, WEEKLY_VERSION} and run["runtime_sha256"] == fingerprint()
+    )
 
 
 def prepare(
-    source: RunStore, store: RunStore, dataset_id: str, provider: Provider, *, call_budget=180
+    source: RunStore,
+    store: RunStore,
+    dataset_id: str,
+    provider: Provider,
+    *,
+    call_budget=180,
+    weekly_context: JsonObject | None = None,
+    prepared_id: str | None = None,
 ) -> JsonObject:
     records = supervised_records(source, dataset_id)
     _, _, _, gold = read_dataset(source, dataset_id)
+    if weekly_context is not None:
+        from healthlab.data.weekly_context import article_context, validate_eligibility
+
+        validate_eligibility(weekly_context, dataset_id, records)
+        if (
+            prepared_id is None
+            or len(prepared_id) != 64
+            or any(c not in "0123456789abcdef" for c in prepared_id)
+        ):
+            raise ValueError("weekly_prepared_pin_required")
+        if (
+            gold.window.model_dump(mode="json")["mindate"]
+            != weekly_context["cycle"]["capture_window"]["mindate"]
+            or gold.window.maxdate.isoformat()
+            != weekly_context["cycle"]["capture_window"]["maxdate"]
+        ):
+            raise ValueError("weekly_capture_mismatch")
+        records = [r for r in records if r["document_id"] in weekly_context["document_ids"]]
+        for row in records:
+            row["weekly_article"] = article_context(weekly_context, row)
+        if not records:
+            return {
+                "status": "no_new_items",
+                "dataset_id": dataset_id,
+                "weekly_context": weekly_context,
+                "model_calls": 0,
+            }
     if not records or len(records) + 1 > call_budget or not 1 <= call_budget <= 500:
         raise ValueError("Budget must cover every article plus one draft (maximum 500)")
     records.sort(key=lambda r: r["document_id"])
@@ -76,9 +114,11 @@ def prepare(
         row.setdefault("selection_date", row["publication_date"])
         row.setdefault("selection_date_basis", "publication")
     window = gold.window.model_dump(mode="json")
+    if weekly_context is not None:
+        window = {**weekly_context["cycle"]["reporting_window"], "weekly_context": weekly_context}
     run = store.new("editorial", window)
     run.update(
-        version=VERSION,
+        version=WEEKLY_VERSION if weekly_context is not None else VERSION,
         passage_policy=PASSAGE_POLICY,
         runtime_sha256=fingerprint(),
         dataset_id=dataset_id,
@@ -95,6 +135,8 @@ def prepare(
         draft_planned=False,
         batch_canaries=[],
     )
+    if weekly_context is not None:
+        run["prepared_id"] = prepared_id
     for row in records:
         job = store.new("editorial_call", window)
         job.update(role="classify", document_id=row["document_id"], status="prepared")
@@ -115,7 +157,26 @@ def load(
         raise ValueError("Editorial passage policy differs from its runtime")
     if provider and run["provider"] != provider.identity():
         raise ValueError("Provider identity differs from pinned run")
+    if (run.get("version") == WEEKLY_VERSION) != ("weekly_context" in run["question"]):
+        raise ValueError("weekly_editorial_version_mismatch")
     records = json.loads(store.read(run["input_sha256"]))
+    if run.get("version") == WEEKLY_VERSION:
+        from healthlab.data.weekly_context import validate_eligibility
+
+        context = run["question"]["weekly_context"]
+        if (
+            not isinstance(run.get("prepared_id"), str)
+            or len(run["prepared_id"]) != 64
+            or any(c not in "0123456789abcdef" for c in run["prepared_id"])
+        ):
+            raise ValueError("weekly_prepared_pin_required")
+        validate_eligibility(context, run["dataset_id"])
+        if (
+            sorted(r["document_id"] for r in records) != context["document_ids"]
+            or {k: v for k, v in run["question"].items() if k != "weekly_context"}
+            != context["cycle"]["reporting_window"]
+        ):
+            raise ValueError("weekly_editorial_membership_mismatch")
     if len({r["document_id"] for r in records}) != len(records):
         raise ValueError("Duplicate editorial article")
     return run, {r["document_id"]: r for r in records}
@@ -138,7 +199,11 @@ def adopt_previous(store: RunStore, run_id: str, parent_id: str, *, probes=()) -
     with runner_lock(store.root):
         run, records = load(store, run_id, for_inference=True)
         parent = store.load(parent_id)
-        if run["input_sha256"] != parent["input_sha256"] or run["provider"] != parent["provider"]:
+        if (
+            run["question"] != parent["question"]
+            or run["input_sha256"] != parent["input_sha256"]
+            or run["provider"] != parent["provider"]
+        ):
             raise ValueError("Parent inputs/provider differ")
         resuming = run.get("parent_run_id") == parent_id and run.get("adoption_status") == "started"
         if run.get("parent_run_id") and not resuming:

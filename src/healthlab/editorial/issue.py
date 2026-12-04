@@ -49,11 +49,15 @@ from pydantic import Field
 from healthlab.common import JsonObject, configure_logging, utc_now, write_text_atomic
 from healthlab.data.datasets import read_dataset
 from healthlab.data.pilot import runner_lock
-from healthlab.editorial.contracts import DraftClaim, EditorialDraft
+from healthlab.editorial.contracts import DraftClaim, EditorialDraft, validate_weekly_claims
 from healthlab.editorial.mail import deliver, mailbox
 from healthlab.editorial.packet import evidence_packet, requires_scope_assessment
 from healthlab.editorial.recall import summary as recall_summary
-from healthlab.editorial.review_policy import fact_time_basis, relative_time_words
+from healthlab.editorial.review_policy import (
+    ai_review_required,
+    fact_time_basis,
+    relative_time_words,
+)
 from healthlab.editorial.runs import jobs, load
 from healthlab.models import Contract, IngestionError
 from healthlab.store import RunStore, json_bytes
@@ -126,6 +130,10 @@ class IssueDraft(EditorialDraft):
     side_news: list[SideItem] = Field(default_factory=list, max_length=10)
 
 
+class IssueVersionConflict(ValueError):
+    """Stable conflict type for trusted adapters; existing CLI ValueError handling applies."""
+
+
 def _claims(draft: EditorialDraft | IssueDraft) -> Iterator[DraftClaim | SideItem]:
     yield from (claim for section in draft.sections for claim in section.facts)
     yield from getattr(draft, "side_news", ())
@@ -164,6 +172,7 @@ def _check(draft: IssueDraft, evidence: list[JsonObject], records: JsonObject) -
     for claim in _claims(draft):
         if not set(claim.evidence_ids) <= by_id.keys():
             raise ValueError("Claim cites evidence outside the pinned packet")
+    validate_weekly_claims(draft.model_dump(), evidence)
     return by_id
 
 
@@ -217,7 +226,10 @@ def _no_release_digest(
     if not calls or any(j["status"] != "completed" for j in calls):
         raise ValueError("Editorial run is unfinished or has failed calls; no issue can be made")
     classified = sum(j["role"] == "classify" for j in calls)
-    roles = ["review", *(["scope"] if requires_scope_assessment(run) else [])]
+    roles = [
+        *(["review"] if ai_review_required(run["version"]) else []),
+        *(["scope"] if requires_scope_assessment(run) else []),
+    ]
     if classified != len(records) or any(
         r not in run.get("prepared_review_roles", []) for r in roles
     ):
@@ -266,6 +278,7 @@ def create_issue(store: RunStore, source_store: RunStore, run_id: str) -> JsonOb
         version=VERSION,
         editorial_run_id=run_id,
         editorial_version=run["version"],
+        **({"prepared_id": run["prepared_id"]} if "prepared_id" in run else {}),
         dataset_id=run["dataset_id"],
         dataset_status=dataset_status,
         sources=sources,
@@ -298,20 +311,27 @@ def title(issue: JsonObject, content: IssueDraft | JsonObject) -> str:
     return NO_RELEASE_TITLE if issue.get("kind") == NO_RELEASE else cast(IssueDraft, content).title
 
 
-def revise(store: RunStore, issue_id: str, content: JsonObject, *, expected_version) -> JsonObject:
+def revise(
+    store: RunStore, issue_id: str, content: JsonObject, *, expected_version, gateway=None
+) -> JsonObject:
     with runner_lock(store.root):
         issue, _, _ = load_issue(store, issue_id)
         if issue.get("kind") == NO_RELEASE:
             raise ValueError("A no-release digest is generated from the run and cannot be revised")
         if expected_version != issue["issue_sha256"]:
-            raise ValueError("Stale issue version; reload before editing")
+            raise IssueVersionConflict("Stale issue version; reload before editing")
         draft = IssueDraft.model_validate(content)
-        _, records = load(store, issue["editorial_run_id"])
+        run, records = load(store, issue["editorial_run_id"])
         _check(draft, json.loads(store.read(issue["evidence_sha256"])), records)
         previous = issue["issue_sha256"]
         issue["issue_sha256"] = store.put(json_bytes(draft.model_dump()))
         issue.setdefault("revisions", []).append(
-            {"previous": previous, "next": issue["issue_sha256"], "created_at": utc_now()}
+            {
+                "previous": previous,
+                "next": issue["issue_sha256"],
+                "created_at": utc_now(),
+                **({"gateway": gateway} if gateway is not None else {}),
+            }
         )
         # The old approval stays in history but cannot approve this edit.
         issue.pop("approval_sha256", None)
@@ -319,6 +339,16 @@ def revise(store: RunStore, issue_id: str, content: JsonObject, *, expected_vers
         store.save(issue)
     render_preview(store, issue_id)
     return issue
+
+
+def _promoted_fact_text(statement: str, row: JsonObject) -> str:
+    """Preserve the weekly supplement's original-date attribution on default promotion."""
+    supplement = row.get("weekly_article")
+    if not supplement or not supplement["supplement"]:
+        return statement
+    if not supplement.get("publication_date") or not supplement.get("attribution"):
+        raise ValueError("weekly_supplement_publication_required")
+    return f"{supplement['label']}. {supplement['attribution']}: {statement}"
 
 
 def promote(
@@ -330,6 +360,7 @@ def promote(
     fact_indexes=None,
     text=None,
     status=None,
+    gateway=None,
 ) -> JsonObject:
     """Add a held-back article's source-bound facts to the side-news section.
 
@@ -344,14 +375,20 @@ def promote(
         if fact_indexes is not None:
             raise ValueError("Choose either classifier facts or your own text, not both")
         return _promote_recalled(
-            store, issue_id, document_id, text, status, expected_version=expected_version
+            store,
+            issue_id,
+            document_id,
+            text,
+            status,
+            expected_version=expected_version,
+            gateway=gateway,
         )
     with runner_lock(store.root):
         issue, draft, by_id = load_issue(store, issue_id)
         if issue.get("kind") == NO_RELEASE:
             raise ValueError("Side news can only be added to an issue with a draft")
         if expected_version != issue["issue_sha256"]:
-            raise ValueError("Stale issue version; reload before editing")
+            raise IssueVersionConflict("Stale issue version; reload before editing")
         if any(e["document_id"] == document_id for e in by_id.values()):
             raise ValueError("This article is already in the issue")
         packet = evidence_packet(store, issue["editorial_run_id"])
@@ -371,7 +408,7 @@ def promote(
             raise ValueError("Choose at least one fact, each once")
         if not all(0 <= i < len(facts) for i in indexes):
             raise ValueError(f"Article has facts 0..{len(facts) - 1}")
-        _, records = load(store, issue["editorial_run_id"])
+        run, records = load(store, issue["editorial_run_id"])
         row = records[document_id]
         evidence = json.loads(store.read(issue["evidence_sha256"]))
         side = sum(e["evidence_id"].startswith("S") for e in evidence)
@@ -388,11 +425,25 @@ def promote(
                     raw_sha256=row["raw_sha256"],
                     promoted_fact_index=index,
                     **f,
+                    **(
+                        {
+                            "weekly_article": row["weekly_article"],
+                            "publication_date": row.get("publication_date"),
+                            "time_basis": fact_time_basis(
+                                f.get("event_date"),
+                                bool(f.get("event_date")),
+                                row.get("publication_date"),
+                                run["question"],
+                            ),
+                        }
+                        if "weekly_article" in row
+                        else {}
+                    ),
                 )
             )
             content["side_news"].append(
                 {
-                    "text": f["statement"],
+                    "text": _promoted_fact_text(f["statement"], row),
                     "reported_status": f["reported_status"],
                     "evidence_ids": [f"S{n}"],
                 }
@@ -407,6 +458,7 @@ def promote(
                 "previous": previous,
                 "next": issue["issue_sha256"],
                 "created_at": utc_now(),
+                **({"gateway": gateway} if gateway is not None else {}),
                 "promoted": {"document_id": document_id, "fact_indexes": indexes},
             }
         )
@@ -418,7 +470,14 @@ def promote(
 
 
 def _promote_recalled(
-    store: RunStore, issue_id: str, document_id: str, text: str, status: str, *, expected_version
+    store: RunStore,
+    issue_id: str,
+    document_id: str,
+    text: str,
+    status: str,
+    *,
+    expected_version,
+    gateway=None,
 ) -> JsonObject:
     if status not in STATUS:
         raise ValueError(f"Status must be one of: {', '.join(STATUS)}")
@@ -427,7 +486,7 @@ def _promote_recalled(
         if issue.get("kind") == NO_RELEASE:
             raise ValueError("Side news can only be added to an issue with a draft")
         if expected_version != issue["issue_sha256"]:
-            raise ValueError("Stale issue version; reload before editing")
+            raise IssueVersionConflict("Stale issue version; reload before editing")
         if any(e["document_id"] == document_id for e in by_id.values()):
             raise ValueError("This article is already in the issue")
         recall = recall_summary(store, issue["editorial_run_id"]) or {"flags": []}
@@ -458,6 +517,9 @@ def _promote_recalled(
                     "quote": p["quote"],
                     "publication_date": row.get("publication_date"),
                     "time_basis": basis,
+                    **(
+                        {"weekly_article": row["weekly_article"]} if "weekly_article" in row else {}
+                    ),
                     "recall_check_id": recall["recall_check_id"],
                 }
             )
@@ -473,6 +535,7 @@ def _promote_recalled(
                 "previous": previous,
                 "next": issue["issue_sha256"],
                 "created_at": utc_now(),
+                **({"gateway": gateway} if gateway is not None else {}),
                 "promoted": {
                     "document_id": document_id,
                     "recall_check_id": recall["recall_check_id"],
@@ -509,12 +572,27 @@ def _recall_outcomes(
 
 
 def approve(store: RunStore, issue_id: str, *, expected_version, reviewer, rationale) -> JsonObject:
+    return _approve(
+        store, issue_id, expected_version=expected_version, reviewer=reviewer, rationale=rationale
+    )
+
+
+def _approve(
+    store: RunStore,
+    issue_id: str,
+    *,
+    expected_version: str,
+    reviewer: str,
+    rationale: str,
+    gateway: JsonObject | None = None,
+) -> JsonObject:
+    """Trusted bridge may supply verified provenance; the CLI retains its old identity."""
     if not reviewer.strip() or not rationale.strip():
         raise ValueError("Reviewer and rationale are required")
     with runner_lock(store.root):
         issue, draft, by_id = load_issue(store, issue_id)
         if expected_version != issue["issue_sha256"]:
-            raise ValueError("Stale issue version; reload before approving")
+            raise IssueVersionConflict("Stale issue version; reload before approving")
         if issue.get("kind") != NO_RELEASE and _time_dated(by_id):
             found = time_word_findings(draft)
             if found:
@@ -526,7 +604,7 @@ def approve(store: RunStore, issue_id: str, *, expected_version, reviewer, ratio
             s["required"] and s["status"] != "completed" for s in issue["sources"]
         ):
             raise ValueError("Required-source coverage is incomplete; issue cannot be approved")
-        event = {
+        event: JsonObject = {
             "issue_id": issue_id,
             "issue_sha256": issue["issue_sha256"],
             "reviewer": reviewer.strip(),
@@ -534,6 +612,9 @@ def approve(store: RunStore, issue_id: str, *, expected_version, reviewer, ratio
             "created_at": utc_now(),
             "identity": "self_declared_local_operator",
         }
+        if gateway is not None:
+            event["identity"] = "gateway_verified_editor"
+            event["gateway"] = gateway
         outcomes = _recall_outcomes(store, issue, by_id)
         if outcomes is not None:
             event["recall_outcomes"] = outcomes

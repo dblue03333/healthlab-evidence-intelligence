@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("dataset_id")
     prep.add_argument("--source-store", type=Path, default=Path("outputs/data_20261026"))
     prep.add_argument("--call-budget", type=int, default=180)
+    prep.add_argument("--weekly-context", type=Path)
+    prep.add_argument("--prepared-id")
     adopt = commands.add_parser(
         "adopt", help="Reuse a parent run's results where this run's prompts are identical"
     )
@@ -61,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
                     args.dataset_id,
                     provider,
                     call_budget=args.call_budget,
+                    weekly_context=json.loads(args.weekly_context.read_bytes())
+                    if args.weekly_context
+                    else None,
+                    prepared_id=args.prepared_id,
                 )
             elif args.command == "adopt":
                 # Review adoption refuses to start while any classification still needs a call.

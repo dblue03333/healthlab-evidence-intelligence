@@ -34,9 +34,11 @@ from healthlab.editorial.review_policy import (
 from healthlab.models import Contract
 
 VERSION = "gold-editorial-19"
+WEEKLY_VERSION = "gold-editorial-20"
 # Finished known schemas stay readable; inference and mutations require the exact
 # current runtime. Legacy review findings never silently acquire new semantics.
 READ_VERSIONS = {
+    WEEKLY_VERSION,
     "gold-editorial-1",
     "gold-editorial-2",
     "gold-editorial-3",
@@ -65,6 +67,7 @@ CONTEXT_CONTRACTS = {
     "gold-editorial-17": "fact-context-2",
     "gold-editorial-18": "fact-context-2",
     "gold-editorial-19": "fact-context-2",
+    "gold-editorial-20": "fact-context-2",
 }
 MAX_BODY_CHARS = 20_000
 
@@ -452,6 +455,8 @@ class EditorialDraft(Contract):
 def canonical_proposal(
     value: JsonObject, article: dict[str, str], window: JsonObject, *, version=VERSION
 ) -> JsonObject:
+    if (version == WEEKLY_VERSION) != ("weekly_context" in window):
+        raise ValueError("weekly_editorial_version_mismatch")
     contract = CONTEXT_CONTRACTS.get(version)
     date_policy = DATE_POLICY if version in DATE_POLICY_VERSIONS else None
     model = (
@@ -555,6 +560,10 @@ def canonical_proposal(
     if date_policy:
         result["date_policy"] = date_policy
         result["publication_date"] = publication_date
+        if version == WEEKLY_VERSION:
+            from healthlab.data.weekly_context import article_context
+
+            result["weekly_article"] = article_context(window["weekly_context"], article)
         result["trusted_origin_hosts"] = trusted_hosts if trusted_repost else []
     if version in RELEASE_POLICY_VERSIONS:
         result["release_policy"] = RELEASE_POLICY
@@ -563,3 +572,23 @@ def canonical_proposal(
     elif version in TOPIC_ONLY_VERSIONS:
         result["release_policy"] = TOPIC_ONLY_POLICY
     return result
+
+
+def validate_weekly_claims(draft: JsonObject, evidence: list[JsonObject]) -> None:
+    """A supplement label and its original date must survive model output/revision."""
+    by_id = {e["evidence_id"]: e for e in evidence}
+    claims = [c for section in draft["sections"] for c in section["facts"]]
+    claims += draft.get("side_news", [])
+    for claim in claims:
+        for evidence_id in claim["evidence_ids"]:
+            info = by_id[evidence_id].get("weekly_article")
+            if (
+                info
+                and info["supplement"]
+                and (
+                    not info["attribution"]
+                    or info["label"] not in claim["text"]
+                    or info["attribution"] not in claim["text"]
+                )
+            ):
+                raise ValueError("weekly_supplement_attribution_required")

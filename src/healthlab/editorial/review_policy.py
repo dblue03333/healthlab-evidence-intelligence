@@ -47,7 +47,7 @@ TOPIC_ONLY_POLICY = "topic-only-1"
 # time basis that the writer must follow; only an article whose every fact is dated before
 # the period is held back.
 PUBLICATION_WINDOW_POLICY = "publication-window-1"
-PUBLICATION_WINDOW_VERSIONS = {"gold-editorial-19"}
+PUBLICATION_WINDOW_VERSIONS = {"gold-editorial-19", "gold-editorial-20"}
 TOPIC_ONLY_VERSIONS = {"gold-editorial-18", *PUBLICATION_WINDOW_VERSIONS}
 NO_REVIEW_POLICIES = {TOPIC_ONLY_POLICY, PUBLICATION_WINDOW_POLICY}
 # Time basis of one fact under publication-window-1, derived by code, never by a model.
@@ -91,7 +91,12 @@ def ai_review_required(version: str) -> bool:
 
 
 def published_in_window(publication_date: str | None, window: JsonObject) -> bool:
-    return bool(publication_date) and window["mindate"] <= publication_date <= window["maxdate"]
+    # Only publication attribution uses capture overlap; event meaning stays nominal.
+    attribution = window.get("weekly_context", {}).get("cycle", {}).get("capture_window", window)
+    return (
+        bool(publication_date)
+        and attribution["mindate"] <= publication_date <= attribution["maxdate"]
+    )
 
 
 def fact_time_basis(

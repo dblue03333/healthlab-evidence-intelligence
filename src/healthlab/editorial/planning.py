@@ -160,7 +160,11 @@ def adopt_reviewed(store: RunStore, run_id: str, parent_id: str) -> JsonObject:
         if any(j["role"] == "classify" and j["status"] == "prepared" for j in calls):
             raise ValueError("Finish attempting all articles before adopting review")
         parent = store.load(parent_id)
-        if parent["input_sha256"] != run["input_sha256"] or parent["provider"] != run["provider"]:
+        if (
+            parent["question"] != run["question"]
+            or parent["input_sha256"] != run["input_sha256"]
+            or parent["provider"] != run["provider"]
+        ):
             raise ValueError("Parent inputs/provider differ")
         proposals = {
             j["document_id"]: j["result_sha256"]

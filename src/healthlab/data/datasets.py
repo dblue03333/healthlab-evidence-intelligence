@@ -331,7 +331,7 @@ def assemble(
     return dataset, bronze, silver, gold
 
 
-def build_dataset(store: RunStore, collection_id: str) -> JsonObject:
+def build_dataset(store: RunStore | CollectionStorage, collection_id: str) -> JsonObject:
     storage = collection_storage(store)
     with storage.state.lock():
         collection = storage.load(collection_id)

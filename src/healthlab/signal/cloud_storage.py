@@ -2,20 +2,30 @@
 
 Use a direct/session PostgreSQL connection, never transaction pooling: writer
 serialization uses a session advisory lock. Losing that connection aborts work.
+While the lock is held, a background ping keeps the session active so a database
+that suspends idle computes (Neon Free after five minutes) keeps the lock.
 """
 
 import hashlib
 import json
+import logging
 import re
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Thread, get_ident
 from typing import Any
 
 from healthlab.common import utc_now
 from healthlab.models import MANIFEST_VERSION, IngestionError
 from healthlab.signal.storage import CollectionStorage
 from healthlab.store import json_bytes
+
+logger = logging.getLogger(__name__)
+
+# Shorter than the five-minute idle suspension of Neon's Free plan.
+WRITER_KEEPALIVE_SECONDS = 60.0
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS healthlab_signal_storage ("
@@ -79,7 +89,9 @@ class GCSObjectStore:
 
 
 class PostgresCollectionState:
-    def __init__(self, dsn, namespace, object_location):
+    def __init__(
+        self, dsn, namespace, object_location, *, keepalive_seconds=WRITER_KEEPALIVE_SECONDS
+    ):
         import psycopg
 
         if not re.fullmatch(r"[a-z0-9_-]{1,64}", namespace):
@@ -87,8 +99,10 @@ class PostgresCollectionState:
         self.dsn = dsn
         self.namespace = namespace
         self.object_location = object_location
+        self.keepalive_seconds = keepalive_seconds
         self.driver = psycopg
         self.connection = None
+        self._runner_thread: int | None = None
         self.lock_key = int.from_bytes(
             hashlib.sha256(namespace.encode()).digest()[:8], "big", signed=True
         )
@@ -125,6 +139,9 @@ class PostgresCollectionState:
 
     @contextmanager
     def lock(self):
+        if self._runner_thread == get_ident():
+            yield
+            return
         if self.connection is not None:
             raise ValueError("Storage instances cannot share nested/concurrent writer sessions")
         with self._safe_database(), self._connect() as connection:
@@ -136,10 +153,54 @@ class PostgresCollectionState:
             self.connection = connection
             try:
                 self._check_schema(connection)
-                yield
+                with self._keepalive(connection):
+                    yield
             finally:
                 # Closing the session releases the lock, even after connection failure.
                 self.connection = None
+
+    @contextmanager
+    def _keepalive(self, connection: Any) -> Iterator[None]:
+        """Ping the lock session while the writer works on other I/O.
+
+        psycopg serializes statements on one connection, so a ping waits for the
+        writer's statement and runs inside its transaction when one is open.
+        """
+        stop = Event()
+
+        def ping() -> None:
+            failures = 0
+            while not stop.wait(self.keepalive_seconds):
+                if connection.closed:
+                    return
+                try:
+                    connection.execute("SELECT 1")
+                except self.driver.Error as exc:
+                    # A ping fails inside a transaction the writer is rolling back. The
+                    # writer reports a lost session on its own next statement.
+                    failures += 1
+                    if failures == 1:
+                        logger.warning("Writer keep-alive ping failed: %s", type(exc).__name__)
+
+        thread = Thread(target=ping, name="healthlab-writer-keepalive", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=self.keepalive_seconds)
+
+    @contextmanager
+    def runner_lock(self) -> Iterator[None]:
+        """Keep collection and dataset publication under the same writer session."""
+        if self.connection is not None:
+            raise ValueError("Runner requires its own writer session")
+        with self.lock():
+            self._runner_thread = get_ident()
+            try:
+                yield
+            finally:
+                self._runner_thread = None
 
     def initialize(self):
         """Explicit, additive schema bootstrap. Never called by collect()."""

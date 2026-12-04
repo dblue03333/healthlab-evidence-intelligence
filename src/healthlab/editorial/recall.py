@@ -1,6 +1,6 @@
 """Second-model recall check: did the pipeline drop an article that is on topic?
 
-A model from a different family (GLM-5.2 on FPT by default) reads every article the run
+A model from a different family (GLM-5.3-Flash on FPT by default) reads every article the run
 did not release, with the pipeline's own scope prompt and criteria, unchanged. An article
 it rates "substantive" without outside knowledge is shown to the approver as "possibly
 missed". Nothing is released by this check: the approver promotes or ignores each flag,
@@ -39,7 +39,7 @@ from healthlab.store import RunStore, json_bytes
 
 VERSION = "recall-check-1"
 MODE = "editorial_recall"
-DEFAULT_MODEL = "GLM-5.2"
+DEFAULT_MODEL = "GLM-5.3-Flash"
 
 
 def recall_provider(model: None = None, client: None = None) -> Provider:
@@ -69,7 +69,7 @@ def targets(store: RunStore, run: JsonObject) -> list[str]:
 def check(store: RunStore, run_id: str, provider: Provider, *, max_calls=None) -> JsonObject:
     """Run the recall check, resuming a previous one. Returns the recall record."""
     with runner_lock(store.root):
-        run, records = load(store, run_id)
+        run, records = load(store, run_id, for_inference=True)
         wanted = targets(store, run)
         if run.get("recall_check_id"):
             record = store.load(run["recall_check_id"])
@@ -78,7 +78,7 @@ def check(store: RunStore, run_id: str, provider: Provider, *, max_calls=None) -
         else:
             record = store.new(MODE, run["question"])
             record.update(
-                version=VERSION,
+                version="recall-check-2" if "weekly_context" in run["question"] else VERSION,
                 editorial_run_id=run_id,
                 editorial_version=run["version"],
                 provider=provider.identity(),
@@ -89,6 +89,8 @@ def check(store: RunStore, run_id: str, provider: Provider, *, max_calls=None) -
             store.save(record)
             run["recall_check_id"] = record["run_id"]
             store.save(run)
+        if record["question"] != run["question"]:
+            raise ValueError("Recall weekly context differs")
         if record["targets"] != wanted:
             raise ValueError("The run's held-back articles changed since the recall check began")
         # Every target at most twice: one attempt plus one rerun after a failure.

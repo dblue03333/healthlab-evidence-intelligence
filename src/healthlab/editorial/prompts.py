@@ -9,6 +9,7 @@ from healthlab.common import JsonObject
 from healthlab.editorial.contracts import (
     CONTEXT_CONTRACTS,
     VERSION,
+    WEEKLY_VERSION,
     ContextReferenceProposal,
     EditorialDraft,
     ReferenceArticleProposal,
@@ -278,6 +279,9 @@ code-resolved from the publication year and must still belong to this fact's eve
     if version in PUBLICATION_WINDOW_VERSIONS and role == "draft":
         instruction += PUBLICATION_WINDOW_DRAFT
     content: JsonObject = {"reporting_window": window}
+    if "weekly_context" in window:
+        content["weekly_context"] = window["weekly_context"]
+        instruction += "\nPrevious-cycle supplements must carry the explicit label Bổ sung từ kỳ trước and exact original publication-date attribution. Event dates retain nominal reporting meaning. Never invent publication dates from selection/update dates."
     if article is not None:
         content["article"] = {
             k: article[k]
@@ -316,7 +320,13 @@ code-resolved from the publication year and must still belong to this fact's eve
             + "\nSchema: "
             + json.dumps(schema.model_json_schema(), ensure_ascii=False),
         },
-        {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
+        {
+            "role": "user",
+            # JSONB does not retain map insertion order. Weekly prompts must be
+            # byte-stable after materialization in a different process.
+            # Preserve archived v19-and-earlier prompt bytes exactly.
+            "content": json.dumps(content, ensure_ascii=False, sort_keys=version == WEEKLY_VERSION),
+        },
     ], schema
 
 
