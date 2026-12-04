@@ -63,6 +63,67 @@ def run_friday(
     return {**result, "weekly_cycle": context}
 
 
+def find_friday_collection(
+    storage: CollectionStorage,
+    registry: Registry,
+    *,
+    now: datetime,
+    stream_id: str,
+    cutoff: datetime | None = None,
+) -> JsonObject | None:
+    """Look up a stored Friday collection and its dataset without collecting."""
+    context = cycle(now, stream_id, cutoff)
+    window = context["capture_window"]
+    question = {"mindate": window["mindate"], "maxdate": window["maxdate"]}
+    state = storage.state
+    if not isinstance(state, PostgresCollectionState):
+        raise ValueError("Weekly cloud collection requires PostgreSQL state")
+    try:
+        with state.runner_lock():
+            collection = _matching_collection(storage, registry, question, context["cycle_id"])
+            if collection is None or collection["status"] == "running":
+                return None
+            collection_id = collection["run_id"]
+            return _completed_dataset_summary(storage, collection_id, question) or {
+                "status": "collected_without_dataset",
+                "collection_id": collection_id,
+            }
+    except IngestionError as exc:
+        # The nonblocking runner lock is unavailable while a writer holds it.
+        if exc.code == "collection_busy":
+            return None
+        raise
+
+
+def _matching_collection(
+    storage: CollectionStorage, registry: Registry, question: JsonObject, operation: str
+) -> JsonObject | None:
+    collections = (storage.load(run_id) for run_id in storage.state.list_runs("signal_collection"))
+    matches = [run for run in collections if run.get("operation_id") == operation]
+    if len(matches) > 1 or (
+        matches
+        and (matches[0]["question"] != question or matches[0]["registry"] != registry.model_dump())
+    ):
+        raise IngestionError("weekly_lineage", "Stored weekly collection lineage differs")
+    return matches[0] if matches else None
+
+
+def _completed_dataset_summary(
+    storage: CollectionStorage, collection_id: str, question: JsonObject
+) -> JsonObject | None:
+    for dataset_run_id in storage.state.list_runs("signal_dataset"):
+        dataset = storage.load(dataset_run_id)
+        if dataset.get("collection_id") == collection_id and dataset["status"] == "completed":
+            return {
+                "dataset_id": dataset["dataset_sha256"],
+                "status": dataset["dataset_status"],
+                "collection_id": collection_id,
+                "window": question,
+                "reused": True,
+            }
+    return None
+
+
 def _run_window(
     storage: CollectionStorage,
     registry: Registry,
@@ -79,18 +140,8 @@ def _run_window(
         raise ValueError("Weekly collection requires enabled HTML/API sources")
     question = {"mindate": start.isoformat(), "maxdate": end.isoformat()}
     with state.runner_lock():
-        collections = (storage.load(run_id) for run_id in state.list_runs("signal_collection"))
-        matches = [run for run in collections if run.get("operation_id") == operation]
-        if len(matches) > 1 or (
-            matches
-            and (
-                matches[0]["question"] != question
-                or matches[0]["registry"] != registry.model_dump()
-            )
-        ):
-            raise IngestionError("weekly_lineage", "Stored weekly collection lineage differs")
-        if matches:
-            collection = matches[0]
+        collection = _matching_collection(storage, registry, question, operation)
+        if collection is not None:
             if collection["status"] == "running":
                 logger.info("Resuming weekly collection %s", collection["run_id"])
                 collection = resume_collection(storage, collection["run_id"], rss_client=client)
@@ -106,16 +157,9 @@ def _run_window(
                 operation_id=operation,
             )
         collection_id = collection["run_id"]
-        for dataset_run_id in state.list_runs("signal_dataset"):
-            dataset = storage.load(dataset_run_id)
-            if dataset.get("collection_id") == collection_id and dataset["status"] == "completed":
-                return {
-                    "dataset_id": dataset["dataset_sha256"],
-                    "status": dataset["dataset_status"],
-                    "collection_id": collection_id,
-                    "window": question,
-                    "reused": True,
-                }
+        result = _completed_dataset_summary(storage, collection_id, question)
+        if result is not None:
+            return result
         return {
             **build_dataset(storage, collection_id),
             "collection_id": collection_id,
