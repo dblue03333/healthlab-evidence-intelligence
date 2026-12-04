@@ -29,6 +29,15 @@ from healthlab.store import RunStore
 logger = logging.getLogger(__name__)
 
 
+def source_config_digest(registry: Path, storage_config: Path) -> str:
+    return digest(
+        [
+            hashlib.sha256(registry.read_bytes()).hexdigest(),
+            hashlib.sha256(storage_config.read_bytes()).hexdigest(),
+        ]
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -49,12 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         now = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
         pins = validate_request(json.loads(args.request.read_bytes()), now)
         manifest = package_manifest(args.worker_root)
-        config_hash = digest(
-            [
-                hashlib.sha256(args.registry.read_bytes()).hexdigest(),
-                hashlib.sha256(args.storage_config.read_bytes()).hexdigest(),
-            ]
-        )
+        config_hash = source_config_digest(args.registry, args.storage_config)
         if (
             manifest["sha256"] != pins["package_sha256"]
             or config_hash != pins["source_config_sha256"]

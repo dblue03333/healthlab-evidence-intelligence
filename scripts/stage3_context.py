@@ -18,9 +18,13 @@ def create_context(root: Path, worker: Path, output: Path, images: dict[str, str
     for path in sorted((root / "src/healthlab").rglob("*")):
         if path.is_file() and path.suffix in {".py", ".sql"}:
             sources["python/healthlab/" + str(path.relative_to(root / "src/healthlab"))] = path
-    for rel in ("pyproject.toml", "uv.lock"):
+    for rel in (
+        "pyproject.toml",
+        "uv.lock",
+        "config/signal_sources.json",
+        "config/signal_sources_cloud.json",
+    ):
         sources["pipeline/" + rel] = root / rel
-    sources["pipeline/config/signal_sources.json"] = root / "config/signal_sources.json"
     for path in sorted((worker / "worker").rglob("*.ts")):
         sources["worker/" + str(path.relative_to(worker))] = path
     for rel in (
