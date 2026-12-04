@@ -4,15 +4,22 @@ import hashlib
 import json
 import os
 import socket
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
+from healthlab.common import JsonObject
+from healthlab.data import orchestration_runtime
 from healthlab.data.orchestration import package_manifest
 from healthlab.data.orchestration_runtime import main
-from healthlab.data.weekly_context import digest
+from healthlab.data.weekly_context import cycle, digest
 from healthlab.provider import FakeProvider
+from healthlab.signal.contracts import Registry
+from healthlab.signal.storage import CollectionStorage
 from scripts.stage3_context import create_context
+from tests.test_data_weekly import stored_weekly_storage
+from tests.test_weekly_stage2 import NOW
 
 
 @pytest.fixture
@@ -24,19 +31,9 @@ def roots():
     return root, worker
 
 
-def test_validation_only_reads_no_environment_secret_or_network(
-    roots, tmp_path, monkeypatch, capsys
-):
-    root, worker = roots
-    registry = root / "config/signal_sources.json"
-    storage = root / "config/signal_storage_cloud.example.json"
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("validation_connected")
-
-    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
-    monkeypatch.setattr(socket, "create_connection", forbidden)
-    monkeypatch.delenv("HEALTHLAB_ORCHESTRATION_DATABASE_URL", raising=False)
+def write_validation_request(
+    tmp_path: Path, registry: Path, storage: Path, package_sha256: str, policy: JsonObject
+) -> Path:
     identity = FakeProvider([]).identity()
     request = {
         "stream": "synthetic-validation",
@@ -48,8 +45,8 @@ def test_validation_only_reads_no_environment_secret_or_network(
         "sample_size": 10,
         "policy": {
             "policy_version": "review-policy-1",
-            "sha256": digest(json.loads((worker / "policies/review-policy-1.json").read_bytes())),
-            "definition": json.loads((worker / "policies/review-policy-1.json").read_bytes()),
+            "sha256": digest(policy),
+            "definition": policy,
         },
         "main_provider": identity,
         "recall_provider": identity,
@@ -68,7 +65,7 @@ def test_validation_only_reads_no_environment_secret_or_network(
             "cost_units_per_million_tokens": 1,
             "accounting_contract": "utf8-envelope-bound-1",
         },
-        "package_sha256": package_manifest(worker)["sha256"],
+        "package_sha256": package_sha256,
         "source_config_sha256": digest(
             [
                 hashlib.sha256(registry.read_bytes()).hexdigest(),
@@ -78,6 +75,29 @@ def test_validation_only_reads_no_environment_secret_or_network(
     }
     path = tmp_path / "request.json"
     path.write_text(json.dumps(request))
+    return path
+
+
+def test_validation_only_reads_no_environment_secret_or_network(
+    roots, tmp_path, monkeypatch, capsys
+):
+    root, worker = roots
+    registry = root / "config/signal_sources.json"
+    storage = root / "config/signal_storage_cloud.example.json"
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("validation_connected")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.delenv("HEALTHLAB_ORCHESTRATION_DATABASE_URL", raising=False)
+    path = write_validation_request(
+        tmp_path,
+        registry,
+        storage,
+        package_manifest(worker)["sha256"],
+        json.loads((worker / "policies/review-policy-1.json").read_bytes()),
+    )
     assert (
         main(
             [
@@ -94,6 +114,98 @@ def test_validation_only_reads_no_environment_secret_or_network(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["status"] == "validated_only"
+
+
+@pytest.mark.parametrize(
+    ("collection_status", "dataset_status", "execute", "expected_code", "expected"),
+    [
+        (
+            None,
+            None,
+            False,
+            3,
+            {"status": "waiting", "error_code": "orchestration_collection_missing"},
+        ),
+        (
+            None,
+            None,
+            True,
+            3,
+            {"status": "waiting", "error_code": "orchestration_collection_missing"},
+        ),
+        (
+            "completed",
+            None,
+            False,
+            3,
+            {"status": "waiting", "error_code": "orchestration_collection_missing"},
+        ),
+        (
+            "completed",
+            "partial",
+            False,
+            3,
+            {"status": "waiting", "error_code": "orchestration_collection_not_ready"},
+        ),
+        ("completed", "ready", False, 0, {"status": "validated_only", "package_sha256": "a" * 64}),
+    ],
+)
+def test_reuse_only_checks_stored_dataset_before_coordinator_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    collection_status: str | None,
+    dataset_status: str | None,
+    execute: bool,
+    expected_code: int,
+    expected: JsonObject,
+) -> None:
+    import psycopg
+
+    config = Path(__file__).resolve().parents[1] / "config"
+    registry = config / "signal_sources.json"
+    storage = config / "signal_storage_cloud.example.json"
+    package_sha256 = "a" * 64
+    path = write_validation_request(
+        tmp_path, registry, storage, package_sha256, {"synthetic": True}
+    )
+    request = json.loads(path.read_bytes())
+    stored = stored_weekly_storage(
+        tmp_path / "stored",
+        Registry.model_validate_json(registry.read_bytes()),
+        cycle(NOW, request["stream"], datetime.fromisoformat(request["cutoff"])),
+        collection_status=collection_status,
+        dataset_status=dataset_status,
+    )
+
+    def fake_storage(config_path: Path) -> CollectionStorage:
+        assert config_path == storage
+        return stored
+
+    def forbid_connect(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Reuse-only probe attempted to open a coordinator connection")
+
+    monkeypatch.setattr(
+        orchestration_runtime, "package_manifest", lambda _: {"sha256": package_sha256}
+    )
+    monkeypatch.setattr(orchestration_runtime, "storage_from_config", fake_storage)
+    monkeypatch.setattr(psycopg, "connect", forbid_connect)
+    monkeypatch.setenv("HEALTHLAB_ORCHESTRATION_DATABASE_URL", "synthetic-never-connected")
+    args = [
+        "--request",
+        str(path),
+        "--worker-root",
+        str(tmp_path),
+        "--registry",
+        str(registry),
+        "--storage-config",
+        str(storage),
+        "--reuse-only",
+    ]
+    if execute:
+        args.append("--execute")
+    assert main(args) == expected_code
+    assert json.loads(capsys.readouterr().out) == expected
 
 
 def test_code_only_build_context_and_no_overwrite(roots, tmp_path):

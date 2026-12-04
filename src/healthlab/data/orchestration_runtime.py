@@ -1,4 +1,4 @@
-"""Explicit opt-in batch runtime. Validation performs no cloud or provider access."""
+"""Explicit opt-in batch runtime with an optional read-only collection check."""
 
 import argparse
 import hashlib
@@ -20,7 +20,7 @@ from healthlab.data.orchestration import (
     validate_request,
 )
 from healthlab.data.orchestration_journal import Journal, OrchestrationError
-from healthlab.data.weekly import run_friday
+from healthlab.data.weekly import find_friday_collection, run_friday
 from healthlab.data.weekly_context import digest
 from healthlab.signal.cloud_storage import storage_from_config
 from healthlab.signal.contracts import Registry
@@ -39,6 +39,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--execute", action="store_true", help="Explicit separately authorized live execution"
     )
+    parser.add_argument(
+        "--reuse-only",
+        action="store_true",
+        help="Never collect; wait for a stored weekly collection",
+    )
     args = parser.parse_args(argv)
     try:
         now = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
@@ -55,6 +60,22 @@ def main(argv: list[str] | None = None) -> int:
             or config_hash != pins["source_config_sha256"]
         ):
             raise OrchestrationError("orchestration_configuration_conflict")
+        if args.reuse_only:
+            collection = find_friday_collection(
+                storage_from_config(args.storage_config),
+                Registry.model_validate_json(args.registry.read_bytes()),
+                now=now,
+                stream_id=pins["stream"],
+                cutoff=datetime.fromisoformat(pins["cutoff"]),
+            )
+            if collection is None or collection["status"] != "ready":
+                code = (
+                    "orchestration_collection_missing"
+                    if collection is None or collection["status"] == "collected_without_dataset"
+                    else "orchestration_collection_not_ready"
+                )
+                print(json.dumps({"status": "waiting", "error_code": code}))
+                return 3
         if not args.execute:
             print(json.dumps({"status": "validated_only", "package_sha256": manifest["sha256"]}))
             return 0
