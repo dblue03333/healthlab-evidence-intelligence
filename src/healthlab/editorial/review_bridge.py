@@ -267,18 +267,36 @@ class EditorialBridge:
                     or not 1 <= len(payload["rationale"].strip()) <= 1600
                 ):
                     raise BridgeError("invalid_request")
-                native._approve(
-                    self.store,
-                    issue_id,
-                    expected_version=payload["expected_version"],
-                    reviewer=command["actor"],
-                    rationale=payload["rationale"],
-                    gateway=gateway,
-                )
+                try:
+                    _, response = native._approve(
+                        self.store,
+                        issue_id,
+                        expected_version=payload["expected_version"],
+                        reviewer=command["actor"],
+                        rationale=payload["rationale"],
+                        gateway=gateway,
+                        project_response=self._project_issue,
+                    )
+                except IngestionError as exc:
+                    if exc.code == "pilot_busy":
+                        raise BridgeError("approval_busy", 503) from exc
+                    raise
+                assert response is not None
+                return response
             issue, content, by_id = native.load_issue(self.store, issue_id)
+        event = native.approval(self.store, issue) if issue.get("approval_sha256") else None
+        return self._project_issue(issue, content, by_id, event)
+
+    def _project_issue(
+        self,
+        issue: JsonObject,
+        content: native.IssueDraft | JsonObject,
+        by_id: JsonObject | None,
+        event: JsonObject | None,
+    ) -> JsonObject:
         # JSON projection only. Browser renders text, never native preview HTML.
         return {
-            "issue_id": issue_id,
+            "issue_id": issue["run_id"],
             "dataset_id": issue["dataset_id"],
             "expected_version": issue["issue_sha256"],
             "kind": issue["kind"],
@@ -290,7 +308,5 @@ class EditorialBridge:
             "recall_flags": (
                 native.recall_summary(self.store, issue["editorial_run_id"]) or {}
             ).get("flags", []),
-            "approval": native.approval(self.store, issue)
-            if issue.get("approval_sha256")
-            else None,
+            "approval": event,
         }

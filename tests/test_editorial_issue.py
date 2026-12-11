@@ -9,7 +9,7 @@ import pytest
 
 from healthlab import editorial as ed
 from healthlab.editorial import issue as issue_mod
-from healthlab.store import RunStore
+from healthlab.store import RunStore, json_bytes
 from tests.test_editorial import proposal, scope_assessment, setup_run
 
 pytestmark = pytest.mark.usefixtures("review_runtime")
@@ -102,6 +102,41 @@ def test_email_requires_approval_and_approval_binds_the_version(tmp_path, monkey
     assert (
         message["Subject"] == "HealthLab Signal · Thử nghiệm hỗ trợ phục hồi chức năng · 2026-10-16"
     )
+
+
+def test_native_approval_retry_reuses_legacy_record_without_writes(tmp_path, monkeypatch):
+    store, issue = create(tmp_path, monkeypatch)
+    issue_id = issue["run_id"]
+    version = issue["issue_sha256"]
+    first = issue_mod.approve(
+        store, issue_id, expected_version=version, reviewer="R", rationale="ok"
+    )
+    assert first["approval_history"] == [first["approval_sha256"]]
+    assert "approval_response_sha256" not in first
+    assert issue_mod.approval(store, first)["identity"] == "self_declared_local_operator"
+    monkeypatch.setattr(store, "put", lambda *_: pytest.fail("Retry wrote an object"))
+    monkeypatch.setattr(store, "save", lambda *_: pytest.fail("Retry wrote the manifest"))
+    retry = issue_mod.approve(
+        store, issue_id, expected_version=version, reviewer="R", rationale="ok"
+    )
+    assert retry == first == store.load(issue_id)
+
+
+def test_native_approval_rejects_mismatched_active_approval(tmp_path, monkeypatch):
+    store, issue = create(tmp_path, monkeypatch)
+    issue_id = issue["run_id"]
+    version = issue["issue_sha256"]
+    issue["approval_sha256"] = store.put(
+        json_bytes({"issue_id": issue_id, "issue_sha256": "a" * 64})
+    )
+    store.save(issue)
+    monkeypatch.setattr(store, "put", lambda *_: pytest.fail("Invalid approval wrote an object"))
+    monkeypatch.setattr(
+        store, "save", lambda *_: pytest.fail("Invalid approval wrote the manifest")
+    )
+    with pytest.raises(ValueError, match="Approval does not match"):
+        issue_mod.approve(store, issue_id, expected_version=version, reviewer="R", rationale="ok")
+    assert store.load(issue_id) == issue
 
 
 def test_revision_clears_approval_and_rejects_unknown_evidence(tmp_path, monkeypatch):

@@ -35,7 +35,7 @@ import html
 import json
 import os
 import sys
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -335,6 +335,7 @@ def revise(
         )
         # The old approval stays in history but cannot approve this edit.
         issue.pop("approval_sha256", None)
+        issue.pop("approval_response_sha256", None)
         issue["stage"] = "draft_ready"
         store.save(issue)
     render_preview(store, issue_id)
@@ -463,6 +464,7 @@ def promote(
             }
         )
         issue.pop("approval_sha256", None)
+        issue.pop("approval_response_sha256", None)
         issue["stage"] = "draft_ready"
         store.save(issue)
     render_preview(store, issue_id)
@@ -545,6 +547,7 @@ def _promote_recalled(
             }
         )
         issue.pop("approval_sha256", None)
+        issue.pop("approval_response_sha256", None)
         issue["stage"] = "draft_ready"
         store.save(issue)
     render_preview(store, issue_id)
@@ -571,10 +574,13 @@ def _recall_outcomes(
     }
 
 
-def approve(store: RunStore, issue_id: str, *, expected_version, reviewer, rationale) -> JsonObject:
-    return _approve(
+def approve(
+    store: RunStore, issue_id: str, *, expected_version: str, reviewer: str, rationale: str
+) -> JsonObject:
+    issue, _ = _approve(
         store, issue_id, expected_version=expected_version, reviewer=reviewer, rationale=rationale
     )
+    return issue
 
 
 def _approve(
@@ -585,14 +591,37 @@ def _approve(
     reviewer: str,
     rationale: str,
     gateway: JsonObject | None = None,
-) -> JsonObject:
-    """Trusted bridge may supply verified provenance; the CLI retains its old identity."""
+    project_response: Callable[
+        [JsonObject, IssueDraft | JsonObject, JsonObject | None, JsonObject], JsonObject
+    ]
+    | None = None,
+) -> tuple[JsonObject, JsonObject | None]:
+    """Return the locked issue snapshot and, when available, the bridge response."""
     if not reviewer.strip() or not rationale.strip():
         raise ValueError("Reviewer and rationale are required")
     with runner_lock(store.root):
         issue, draft, by_id = load_issue(store, issue_id)
         if expected_version != issue["issue_sha256"]:
             raise IssueVersionConflict("Stale issue version; reload before approving")
+        if issue.get("approval_sha256"):
+            existing_event = approval(store, issue)
+            if "approval_response_sha256" in issue:
+                response = json.loads(store.read(issue["approval_response_sha256"]))
+                if (
+                    not isinstance(response, dict)
+                    or response.get("issue_id") != issue_id
+                    or response.get("expected_version") != expected_version
+                    or response.get("approval") != existing_event
+                ):
+                    raise ValueError("Approval response does not match the current approval")
+            else:
+                # Older and CLI approvals have no saved projection.
+                response = (
+                    project_response(issue, draft, by_id, existing_event)
+                    if project_response
+                    else None
+                )
+            return issue, response
         if issue.get("kind") != NO_RELEASE and _time_dated(by_id):
             found = time_word_findings(draft)
             if found:
@@ -618,10 +647,16 @@ def _approve(
         outcomes = _recall_outcomes(store, issue, by_id)
         if outcomes is not None:
             event["recall_outcomes"] = outcomes
+        response = None
+        if project_response is not None:
+            body = json_bytes(project_response(issue, draft, by_id, event))
+            issue["approval_response_sha256"] = store.put(body)
+            # Use the same JSON, including key order, on the first response and retries.
+            response = json.loads(body)
         issue["approval_sha256"] = store.put(json_bytes(event))
         issue.setdefault("approval_history", []).append(issue["approval_sha256"])
         store.save(issue)
-    return issue
+        return issue, response
 
 
 def approval(store: RunStore, issue: JsonObject) -> dict[str, str]:
