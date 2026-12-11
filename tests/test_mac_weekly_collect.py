@@ -383,6 +383,113 @@ def test_other_weekly_results_fail_once(
     assert clock.elapsed < 15
 
 
+def test_partial_receipt_has_only_validated_ids_and_bounded_issues(
+    harness: Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    private_url = "https://private.invalid/article"
+    error_detail = "synthetic exception text"
+    harness.stub(
+        (
+            1,
+            json.dumps(
+                {
+                    "status": "partial",
+                    "collection_id": "a" * 32,
+                    "dataset_id": "d" * 64,
+                    "detail": error_detail,
+                    "secret": SECRET,
+                    "sources": [
+                        None,
+                        {"source_id": private_url, "issues": [{"code": "ignored"}]},
+                        {"source_id": "bad_shape", "issues": {"code": "ignored"}},
+                        {
+                            "source_id": "who_ageing",
+                            "url": private_url,
+                            "issues": [
+                                None,
+                                {"code": SECRET},
+                                {"code": private_url},
+                                {"code": error_detail},
+                                {
+                                    "code": "who_ageing_widget_invalid",
+                                    "url": private_url,
+                                    "detail": error_detail,
+                                },
+                                {"code": "who_ageing_widget_invalid"},
+                                {"code": "ReadTimeout"},
+                                *[{"code": f"listing_issue_{n}"} for n in range(12)],
+                            ],
+                        },
+                    ],
+                }
+            ),
+        )
+    )
+    assert harness.invoke(FakeClock()) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "status": "failed",
+        "reason": "weekly_failed",
+        "child_status": "partial",
+        "attempts": 1,
+        "cycle_id": CONTEXT["cycle_id"],
+        "collection_id": "a" * 32,
+        "dataset_id": "d" * 64,
+        "issues": [
+            {"source_id": "who_ageing", "issue_code": "who_ageing_widget_invalid"},
+            {"source_id": "who_ageing", "issue_code": "ReadTimeout"},
+            *[{"source_id": "who_ageing", "issue_code": f"listing_issue_{n}"} for n in range(8)],
+        ],
+    }
+    assert all(
+        value not in captured.out + captured.err for value in (SECRET, private_url, error_detail)
+    )
+
+
+@pytest.mark.parametrize(
+    ("child_code", "expected"),
+    [
+        ("weekly_lineage", {"error_code": "weekly_lineage"}),
+        ("synthetic_unknown_error", {}),
+        ({"data": SECRET}, {}),
+        (SECRET, {}),
+    ],
+    ids=["allowed", "unknown", "wrong-type", "secret"],
+)
+def test_failed_receipt_only_keeps_allowlisted_error_code(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+    child_code: object,
+    expected: dict[str, str],
+) -> None:
+    harness.stub(
+        (
+            1,
+            json.dumps(
+                {
+                    "status": "failed",
+                    "error_code": child_code,
+                    "collection_id": "A" * 32,
+                    "dataset_id": SECRET,
+                    "sources": None,
+                }
+            ),
+        ),
+    )
+    assert harness.invoke(FakeClock()) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "status": "failed",
+        "reason": "weekly_failed",
+        "child_status": "failed",
+        "attempts": 1,
+        "cycle_id": CONTEXT["cycle_id"],
+        "issues": [],
+        **expected,
+    }
+    assert SECRET not in captured.out + captured.err
+
+
 @pytest.mark.parametrize(
     ("output", "exit_code"),
     [(SECRET, 1), ("", 0), (SECRET + "\nsecond-line", 0), ("x" * (launcher.SECRET_LIMIT + 1), 0)],

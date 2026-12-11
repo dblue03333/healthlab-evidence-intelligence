@@ -55,15 +55,36 @@ CHECK_INTERVAL = 0.25
 SECRET_LIMIT = 16_384
 RESULT_LIMIT = 65_536
 BUSY = {"status": "failed", "error_code": "collection_busy"}
+WEEKLY_ERROR_CODES = {
+    "cache_corrupt",
+    "cache_missing",
+    "cloud_configuration",
+    "cloud_credentials",
+    "cloud_dependencies",
+    "cloud_object_io",
+    "cloud_schema",
+    "cloud_state_io",
+    "collection_busy",
+    "dataset_lineage",
+    "invalid_reference",
+    "invalid_run",
+    "invalid_run_id",
+    "weekly_configuration_or_io",
+    "weekly_lineage",
+}
 COLLECTION_ID = re.compile(r"[a-f0-9]{32}")
+SOURCE_ID = re.compile(r"[a-z0-9_-]{1,64}")
+ISSUE_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+ISSUE_LIMIT = 10
 PLACEHOLDER = re.compile(r"@[A-Z][A-Z0-9_]*@")
 
 
 class Stop(Exception):
-    def __init__(self, code: int, reason: str) -> None:
+    def __init__(self, code: int, reason: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(reason)
         self.code = code
         self.reason = reason
+        self.details = details
 
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -485,6 +506,48 @@ def collect(config: Config, clock: Clock, run: Run) -> dict[str, Any]:
         return attempts(argv, env, window, run, lock_fd, config.checkout, expected_cycle)
 
 
+def receipt_ids(result: dict[str, Any], secret: str) -> dict[str, str]:
+    ids = {}
+    for key, pattern in (("collection_id", COLLECTION_ID), ("dataset_id", DIGEST)):
+        value = result.get(key)
+        if isinstance(value, str) and pattern.fullmatch(value) and secret not in value:
+            ids[key] = value
+    return ids
+
+
+def receipt_issues(sources: Any, secret: str) -> list[dict[str, str]]:
+    if not isinstance(sources, list):
+        return []
+    issues = []
+    seen = set()
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        source_id = source.get("source_id")
+        source_issues = source.get("issues")
+        if (
+            not isinstance(source_id, str)
+            or not SOURCE_ID.fullmatch(source_id)
+            or secret in source_id
+            or not isinstance(source_issues, list)
+        ):
+            continue
+        for issue in source_issues:
+            issue_code = issue.get("code") if isinstance(issue, dict) else None
+            if (
+                not isinstance(issue_code, str)
+                or not ISSUE_CODE.fullmatch(issue_code)
+                or secret in issue_code
+                or (source_id, issue_code) in seen
+            ):
+                continue
+            seen.add((source_id, issue_code))
+            issues.append({"source_id": source_id, "issue_code": issue_code})
+            if len(issues) == ISSUE_LIMIT:
+                return issues
+    return issues
+
+
 def attempts(
     argv: list[str],
     env: dict[str, str],
@@ -519,23 +582,23 @@ def attempts(
             if rc == 0 and result.get("status") == "ready":
                 if canonical(result.get("weekly_cycle")) != canonical(expected_cycle):
                     raise invalid
-                ready = {"status": "ready"}
-                for key, pattern in (("collection_id", COLLECTION_ID), ("dataset_id", DIGEST)):
-                    value = result.get(key)
-                    if (
-                        isinstance(value, str)
-                        and pattern.fullmatch(value)
-                        and env[DATABASE_URL] not in value
-                    ):
-                        ready[key] = value
-                return ready
+                return {"status": "ready", **receipt_ids(result, env[DATABASE_URL])}
         except (ValueError, RecursionError) as exc:
             raise invalid from exc
         if rc == 1 and result == BUSY:
             logger.info("collection_busy (attempt %d)", run.attempts)
             continue
         if rc == 1 and result.get("status") in ("failed", "partial"):
-            raise Stop(1, "weekly_failed")
+            secret = env[DATABASE_URL]
+            details = {
+                "child_status": result["status"],
+                **receipt_ids(result, secret),
+                "issues": receipt_issues(result.get("sources"), secret),
+            }
+            error_code = result.get("error_code")
+            if isinstance(error_code, str) and error_code in WEEKLY_ERROR_CODES:
+                details["error_code"] = error_code
+            raise Stop(1, "weekly_failed", details)
         raise invalid
     raise Stop(75, "busy_attempts_exhausted")
 
@@ -575,6 +638,8 @@ def main(argv: list[str] | None = None, *, clock: Clock | None = None) -> int:
     except Stop as exc:
         code = exc.code
         result = {"status": "skipped" if code == 0 else "failed", "reason": exc.reason}
+        if exc.details is not None:
+            result.update(exc.details)
         logger.log(logging.INFO if code == 0 else logging.ERROR, "%s", exc.reason)
     except (
         OSError,
