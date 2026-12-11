@@ -1,16 +1,19 @@
-"""Bounded WHO Vietnam speeches API supplement; HTML discovery remains visible."""
+"""Bounded WHO Vietnam speeches and Ageing news widget supplements."""
 
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import UUID
 
 from healthlab.common import JsonObject
 from healthlab.models import IngestionError
 from healthlab.signal.contracts import Source
-from healthlab.signal.html_adapter import ConfiguredHTMLAdapter
+from healthlab.signal.html_adapter import ConfiguredHTMLAdapter, parse_day
+from healthlab.signal.html_tree import ArticleTree
 from healthlab.signal.source_http import HTMLFetcher
+from healthlab.signal.source_probe import MAX_LINKS
 
 SITE = "bad9ef31-b8f9-4c48-b98f-345320b3367a"
 PROVIDER = "dynamicProvider13"
@@ -159,29 +162,142 @@ def supplement_speeches(
 
 
 AGEING_URL = "https://www.who.int/health-topics/ageing"
+AGEING_OFFICE = "48ddfd0b-6cf8-4498-afc0-e044db8d1c36"
+AGEING_WIDGET_OFFICES = {
+    AGEING_OFFICE,
+    "8d7173b0-0289-4952-bb3c-6dba0db23f9e",
+    "14c69b22-0ce3-44fa-8e41-dd30676e4e86",
+    "581a52fd-3251-433e-8a10-28e2304aa2b9",
+}
 AGEING_QUERY = {
     "sf_provider": "OpenAccessDataProvider",
     "sf_culture": "en",
     "$top": "3",
     "$orderby": "PublicationDateAndTime desc",
     "$select": "Title,ItemDefaultUrl,FormatedDate,NewsType",
-    "$filter": "publishingoffices/any(s:s eq 48ddfd0b-6cf8-4498-afc0-e044db8d1c36)",
+    "$filter": f"publishingoffices/any(s:s eq {AGEING_OFFICE})",
 }
+
+
+def ageing_widget_limit(path: str) -> int:
+    """Require the same-origin news endpoint, verified offices and fields, newest first, up to three rows."""
+    parsed = urlsplit(path)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+    query = dict(pairs)
+    if (
+        parsed.path != "/api/news/newsitems"
+        or parsed.scheme
+        or parsed.netloc
+        or "#" in path
+        or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        or len(pairs) != len(query)
+        or query.keys() != AGEING_QUERY.keys()
+    ):
+        raise ValueError("Ageing widget endpoint or parameters changed")
+    fields = {field.strip() for field in query["$select"].split(",")}
+    if (
+        query["sf_provider"] != AGEING_QUERY["sf_provider"]
+        or query["sf_culture"] != AGEING_QUERY["sf_culture"]
+        or " ".join(query["$orderby"].split()) != AGEING_QUERY["$orderby"]
+        or not set(AGEING_QUERY["$select"].split(",")).issubset(fields)
+        or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", field) for field in fields)
+        or query["$top"] not in {"1", "2", "3"}
+    ):
+        raise ValueError("Ageing widget provider, fields, order or row limit changed")
+    office_filter = re.fullmatch(
+        r"publishingoffices/any\(\s*([a-z][a-z0-9_]*)\s*:\s*(.*?)\s*\)",
+        query["$filter"].strip(),
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not office_filter:
+        raise ValueError("Ageing widget office filter changed")
+    alias, predicate = office_filter.groups()
+    if predicate.startswith("(") and predicate.endswith(")"):
+        predicate = predicate[1:-1].strip()
+    offices = set()
+    for term in re.split(r"\s+or\s+", predicate, flags=re.IGNORECASE):
+        match = re.fullmatch(rf"{alias}\s+eq\s+([a-f0-9-]{{36}})", term, re.IGNORECASE)
+        if not match:
+            raise ValueError("Ageing widget office predicate changed")
+        offices.add(match[1].lower())
+    if AGEING_OFFICE not in offices or not offices <= AGEING_WIDGET_OFFICES:
+        raise ValueError("Ageing widget office set changed")
+    return int(query["$top"])
+
+
+def resolve_ageing_landing_gaps(
+    result: JsonObject, parent: JsonObject, raw: bytes, adapter: ConfiguredHTMLAdapter
+) -> None:
+    landing_codes = {gap["code"] for gap in result["listing_gaps"] if gap.get("url") == AGEING_URL}
+    resolved = landing_codes & {"listing_no_article_candidates"}
+    if "listing_links_truncated" in landing_codes:
+        # The generic cap counts navigation links. Check only scoped article links
+        # in the bounded landing response, with the same cap on eligible articles.
+        known = set(parent["candidate_urls"])
+        recovered: dict[str, str] = {}
+        for node in ArticleTree(raw).root.nodes():
+            href = node.attrs.get("href")
+            if node.tag != "a" or not href or "#:" in href:
+                continue
+            decision = adapter.classify_url(href, AGEING_URL)
+            if not decision.accepted or decision.url in known or decision.url in recovered:
+                continue
+            title = node.attrs.get("aria-label") or node.attrs.get("title") or node.text()
+            if title.strip():
+                recovered[decision.url] = " ".join(title.split())
+            if len(known) + len(recovered) > MAX_LINKS:
+                break
+        else:
+            resolved.add("listing_links_truncated")
+            if recovered:
+                record_ageing_landing_links(result, parent, raw, adapter, recovered)
+    if resolved:
+        parent["resolved_gap_codes"] = sorted(resolved)
+        result["listing_gaps"] = [
+            gap
+            for gap in result["listing_gaps"]
+            if gap.get("url") != AGEING_URL or gap["code"] not in resolved
+        ]
+
+
+def record_ageing_landing_links(
+    result: JsonObject,
+    parent: JsonObject,
+    raw: bytes,
+    adapter: ConfiguredHTMLAdapter,
+    recovered: dict[str, str],
+) -> None:
+    date_values = adapter.listing_date_values(raw, AGEING_URL)
+    known = {candidate["url"] for candidate in result["candidates"]}
+    date_rule = adapter.rules.listing_date
+    for url, title in recovered.items():
+        if url not in known:
+            result["candidates"].append({"url": url, "title": title})
+        if date_rule:
+            for value in sorted(date_values.get(url, [])):
+                result["dates"].setdefault(url, set()).add(value)
+                result["date_evidence"].setdefault(url, []).append(
+                    {
+                        "locator": f"listing:single-article-container {date_rule.selector.locator}",
+                        "value": value,
+                        "raw_sha256": parent["raw_sha256"],
+                        "listing_url": AGEING_URL,
+                    }
+                )
+    parent["recovered_candidate_urls"] = list(recovered)
+    parent["candidate_urls"].extend(recovered)
+    parent["candidate_count"] = len(parent["candidate_urls"])
+    result["discovered_link_count"] += len(recovered)
 
 
 def supplement_ageing_widget(
     result: JsonObject, source: Source, fetcher: HTMLFetcher, checkpoint: JsonObject, save: Callable
 ) -> JsonObject:
-    """Read the landing's declared top-three widget, never execute upstream JS.
+    """Read the landing's declared widget as a bounded snapshot of current membership.
 
-    This is a current bounded widget snapshot, not an archive of past membership.
-    Missing/changed declarations or malformed payloads remain visible gaps.
+    Missing or unsafe declarations and malformed payloads remain visible gaps.
     """
-    import re
-    from urllib.parse import parse_qsl
-
     from healthlab.signal.discovery import FATAL_STORAGE
-    from healthlab.signal.html_adapter import parse_day
 
     page: JsonObject = {
         "url": AGEING_URL,
@@ -199,28 +315,19 @@ def supplement_ageing_widget(
             for p in result["listing_pages"][:-1]
             if p["url"] == AGEING_URL and p.get("status") == "completed"
         )
-        raw = fetcher.store.read(parent["raw_sha256"])
-        declarations = set(re.findall(rb'read:\s*"(/api/news/newsitems\?[^"<>]+)"', raw))
+        landing = fetcher.store.read(parent["raw_sha256"])
+        declarations = set(re.findall(rb'read:\s*"(/api/news/newsitems\?[^"<>]+)"', landing))
         if len(declarations) != 1:
             raise ValueError("Ageing news widget declaration missing or ambiguous")
         path = declarations.pop().decode("utf-8")
-        parsed = urlsplit(path)
-        pairs = parse_qsl(parsed.query, keep_blank_values=True)
-        if (
-            parsed.path != "/api/news/newsitems"
-            or parsed.netloc
-            or parsed.fragment
-            or len(pairs) != len(AGEING_QUERY)
-            or dict(pairs) != AGEING_QUERY
-        ):
-            raise ValueError("Ageing widget query changed")
+        limit = ageing_widget_limit(path)
         url = "https://www.who.int" + path
         page.update(url=url, declared_by=AGEING_URL, declaration_raw_sha256=parent["raw_sha256"])
         raw, digest = fetcher.fetch(url, checkpoint, save, response_format="json")
         page["raw_sha256"] = digest
         rows = json.loads(raw)["value"]
-        if not isinstance(rows, list) or len(rows) != 3:
-            raise ValueError("Unverified top-three widget payload")
+        if not isinstance(rows, list) or len(rows) != limit:
+            raise ValueError("Ageing widget payload does not match the declared row count")
         additions, seen, previous_day = [], set(), None
         adapter = ConfiguredHTMLAdapter(source.resolved_html_rules)
         for index, row in enumerate(rows):
@@ -245,6 +352,7 @@ def supplement_ageing_widget(
             previous_day = day
             seen.add(decision.url)
             additions.append((decision.url, title, day, index))
+        resolve_ageing_landing_gaps(result, parent, landing, adapter)
         candidates = {c["url"]: c for c in result["candidates"]}
         for url, title, day, index in additions:
             candidates.setdefault(url, {"url": url, "title": title})
@@ -262,8 +370,8 @@ def supplement_ageing_widget(
         result["discovered_link_count"] += len(rows)
         page.update(
             status="completed",
-            returned_count=3,
-            candidate_count=3,
+            returned_count=len(rows),
+            candidate_count=len(rows),
             stop_reason="declared_top_three_snapshot",
             historical_membership_complete=False,
         )
