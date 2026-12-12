@@ -29,7 +29,7 @@ WHO_SEEDS = {
     "/vietnam/news/commentaries/1": "/vietnam/news/commentaries/detail/",
     "/vietnam/news/speeches/1": "/vietnam/news/speeches/speech/",
 }
-LISTING = "/tin-tuc-su-kien-c1780.aspx"
+LISTING = "/tin-tuc-su-kien-c1780-p1.aspx"
 TITLE = "SYNTHETIC ARTICLE TITLE SENTINEL"
 ERROR = "SYNTHETIC PRIVATE EXCEPTION TEXT"
 HCM_ARTICLE = "/canary-article-sentinel-c1780-101.aspx"

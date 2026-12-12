@@ -71,7 +71,8 @@ class Source(Contract):
                 discovery = self.html_discovery
                 if discovery.hcm_search_inventory and (
                     rules.host != "medinet.hochiminhcity.gov.vn"
-                    or parsed.path != "/tin-tuc-su-kien-c1780.aspx"
+                    or parsed.path
+                    not in {"/tin-tuc-su-kien-c1780.aspx", "/tin-tuc-su-kien-c1780-p1.aspx"}
                     or discovery.wordpress_api_url
                     or discovery.moh_portal_categories
                 ):

@@ -562,6 +562,9 @@ def test_captured_hcm_sidebar_respects_explicit_date_policy(tmp_path, policy):
         1
     ]
     # Historical HTML/date fixture, isolated from the separately tested search supplement.
+    src.url = next(
+        e["source_url"] for e in entries if e["file"] == "hcm_sidebar_listing_20261026.html.gz"
+    )
     src.html_discovery.hcm_search_inventory = False
     src.html_rules.window_date_policy = policy
     requests = []

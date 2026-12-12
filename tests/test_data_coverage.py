@@ -12,7 +12,7 @@ import pytest
 from healthlab.data.coverage import compare, identity
 from healthlab.data.datasets import build_dataset, gold_records
 from healthlab.signal.collection import collect
-from healthlab.signal.contracts import Registry
+from healthlab.signal.contracts import Registry, Source
 from healthlab.store import RunStore
 from scripts.build_coverage_reference import cards
 from tests.test_data_pipeline import POLICY, capture
@@ -112,10 +112,15 @@ def test_captured_hcm_stale_listing_does_not_lose_previously_observed_october_ar
     src = Registry.model_validate_json((root / "config/signal_sources.json").read_bytes()).sources[
         1
     ]
+    entries = json.loads((fixtures / "provenance.json").read_bytes())
+    legacy_url = next(
+        e["source_url"] for e in entries if e["file"] == "hcm_coverage_listing_20261027.html.gz"
+    )
+    legacy = Source.model_validate(src.model_dump() | {"url": legacy_url})
     # This historical capture isolates category/history behavior; search has separate fixtures.
     src.html_discovery.hcm_search_inventory = False
+    legacy.html_discovery.hcm_search_inventory = False
     store = RunStore(tmp_path)
-    entries = json.loads((fixtures / "provenance.json").read_bytes())
     articles = {
         e["source_url"]: gzip.decompress((fixtures / e["file"]).read_bytes())
         for e in entries
@@ -124,20 +129,23 @@ def test_captured_hcm_stale_listing_does_not_lose_previously_observed_october_ar
     articles["https://medinet.hochiminhcity.gov.vn/tin-tuc-su-kien-c1780-p2.aspx"] = (
         gzip.decompress((fixtures / "hcm_coverage_page2_20261027.html.gz").read_bytes())
     )
-    for name in ["hcm_coverage_listing_20261027.html.gz", "hcm_sidebar_listing_20261026.html.gz"]:
+    for source, name in [
+        (legacy, "hcm_coverage_listing_20261027.html.gz"),
+        (src, "hcm_sidebar_listing_20261026.html.gz"),
+    ]:
         listing = gzip.decompress((fixtures / name).read_bytes())
 
-        def respond(request, listing=listing):
+        def respond(request, listing=listing, listing_url=source.url):
             return httpx.Response(
                 200,
-                content=listing if str(request.url) == src.url else articles[str(request.url)],
+                content=listing if str(request.url) == listing_url else articles[str(request.url)],
                 headers={"content-type": "text/html"},
             )
 
         with httpx.Client(transport=httpx.MockTransport(respond)) as client:
             run = collect(
                 store,
-                Registry(schema_version="signal-registry-3", sources=[src]),
+                Registry(schema_version="signal-registry-3", sources=[source]),
                 mindate=date(2026, 10, 7),
                 maxdate=date(2026, 10, 13),
                 rss_client=client,
