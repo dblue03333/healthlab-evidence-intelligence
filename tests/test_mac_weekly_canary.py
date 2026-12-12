@@ -171,6 +171,48 @@ def test_notification_failure_preserves_result(deployment):
     assert json.loads((config.log_dir / launcher.RECEIPT).read_bytes())["exit_code"] == 3
 
 
+@pytest.mark.parametrize("had_state", [True, False])
+def test_receipt_failure_keeps_old_baseline(deployment, monkeypatch, had_state):
+    config, cfg = deployment
+    state = config.log_dir / launcher.STATE
+    alerts = []
+    if had_state:
+        state.write_text('{"synthetic": "old baseline"}\n')
+        state.chmod(0o600)
+
+    def runner(args, **kwargs):
+        state.write_text('{"synthetic": "new baseline"}\n')
+        state.chmod(0o600)
+        return subprocess.CompletedProcess(args, 3, json.dumps(_child_result(3)).encode(), b"")
+
+    def fail_receipt(_path, _receipt):
+        raise OSError(SENTINEL)
+
+    monkeypatch.setattr(launcher, "_write_receipt", fail_receipt)
+    assert launcher.main(["--config", str(cfg)], runner=runner, notify=alerts.append) == 1
+    assert alerts == ["error"]
+    if had_state:
+        assert state.read_text() == '{"synthetic": "old baseline"}\n'
+        assert stat.S_IMODE(state.stat().st_mode) == 0o600
+    else:
+        assert not state.exists()
+    assert not list(config.log_dir.glob(".canary-state-*"))
+
+
+def test_child_failure_keeps_old_baseline(deployment):
+    config, cfg = deployment
+    state = config.log_dir / launcher.STATE
+    state.write_text('{"synthetic": "old baseline"}\n')
+    state.chmod(0o600)
+
+    def runner(args, **kwargs):
+        state.write_text('{"synthetic": "new baseline"}\n')
+        return subprocess.CompletedProcess(args, 3, SENTINEL.encode(), b"")
+
+    assert launcher.main(["--config", str(cfg)], runner=runner, notify=lambda _s: None) == 1
+    assert state.read_text() == '{"synthetic": "old baseline"}\n'
+
+
 def test_render_is_offline_and_template_escapes_absolute_paths(deployment, tmp_path):
     config, cfg = deployment
     output = tmp_path / "candidate & unused.plist"

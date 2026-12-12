@@ -268,6 +268,30 @@ def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def _state_snapshot(path: Path) -> bytes | None:
+    try:
+        with _private_file(path, os.O_RDONLY) as fd, os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_state(path: Path, snapshot: bytes | None) -> None:
+    # Keep the old baseline so the next run reports the same change again.
+    if snapshot is None:
+        path.unlink(missing_ok=True)
+        return
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".canary-state-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(snapshot)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
 def notify_local(status: str) -> None:
     if status not in {"gap", "changed", "error"}:
         raise ValueError("invalid_notification_status")
@@ -316,6 +340,8 @@ def _alert(notify: Callable[[str], None], status: str, diagnostics: int | None =
 def run_canary(config: Config, *, runner: Runner, notify: Callable[[str], None]) -> int:
     with config.open_logs() as (log, diagnostics):
         fcntl.flock(log, fcntl.LOCK_EX)
+        state = config.log_dir / STATE
+        snapshot = _state_snapshot(state)
         try:
             child = runner(
                 [
@@ -360,7 +386,12 @@ def run_canary(config: Config, *, runner: Runner, notify: Callable[[str], None])
                 "error_code": "canary_child_failed",
             }
             os.write(diagnostics, b"code=canary_child_failed\n")
-        _write_receipt(config.log_dir / RECEIPT, receipt)
+            _restore_state(state, snapshot)
+        try:
+            _write_receipt(config.log_dir / RECEIPT, receipt)
+        except OSError:
+            _restore_state(state, snapshot)
+            raise
         if receipt["exit_code"] in (1, 3):
             _alert(notify, receipt["status"], diagnostics)
         return receipt["exit_code"]

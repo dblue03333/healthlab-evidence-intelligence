@@ -58,6 +58,7 @@ class Site:
     bad_speech_key: bool = False
     volume: int = 1
     search_total: int = 1
+    date_conflict: bool = False
     requests: list[httpx.Request] = field(default_factory=list)
     steps: list[str] = field(default_factory=list)
 
@@ -142,9 +143,11 @@ class Site:
                     count=self.search_total,
                     cards="".join(
                         _card(
-                            f"/canary-search-c1780-{401 + index}.aspx",
+                            HCM_ARTICLE
+                            if self.date_conflict and index == 0
+                            else f"/canary-search-c1780-{401 + index}.aspx",
                             "time",
-                            f"{day}/12/2026",
+                            "07/12/2026" if self.date_conflict and index == 0 else f"{day}/12/2026",
                             title,
                         )
                         for index in range(offset, min(offset + 15, self.search_total))
@@ -336,7 +339,9 @@ def test_unsupported_disabled_and_vietnam_date_default(invoke, tmp_path, monkeyp
     path.write_text(json.dumps(registry))
     site = Site()
     code, result, _ = invoke(site, registry=path, dates=[])
-    assert code == 0
+    assert code == 1
+    assert result["status"] == "gap"
+    assert result["error_code"] == "canary_no_sources_checked"
     assert result["window"] == {"mindate": "2026-12-04", "maxdate": "2026-12-11"}
     assert len(result["sources"]) == 1
     skipped = source(result, "manual_source")
@@ -380,6 +385,18 @@ def test_widget_accepted_drift_advances_and_reordering_is_stable(invoke, tmp_pat
     code, reordered, _ = invoke(Site(top=2, query_reordered=True))
     assert code == 0
     assert source(reordered, "who_ageing")["fingerprint"]["sha256"] == who["fingerprint"]["sha256"]
+
+
+def test_listing_and_search_date_conflict_is_a_gap(invoke, tmp_path):
+    assert invoke(Site())[0] == 0
+    baseline = state(tmp_path)["baselines"]["hcm_health"]
+    code, result, _ = invoke(Site(date_conflict=True))
+    hcm = source(result, "hcm_health")
+    assert code == 1
+    assert result["status"] == "gap"
+    assert hcm["status"] == "gap"
+    assert "html_date_conflict" in hcm["gap_codes"]
+    assert state(tmp_path)["baselines"]["hcm_health"] == baseline
 
 
 def test_moh_renamed_field_leaves_gap_and_changed_fact(invoke):

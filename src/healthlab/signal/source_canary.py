@@ -351,7 +351,10 @@ def _observe_source(
         in_window = 0
         for candidate in candidates:
             days = dates.get(candidate["url"], set())
-            if len(days) == 1 and start <= next(iter(days)) <= end:
+            if len(days) > 1:
+                # Collection fails this candidate with the same code (html_sources.py).
+                result["gap_codes"].append("html_date_conflict")
+            elif len(days) == 1 and start <= next(iter(days)) <= end:
                 in_window += 1
         result["counts"].update(
             candidates=len(candidates),
@@ -462,6 +465,10 @@ def run_source_canary(
                 result["sources"].append(outcome)
         result["status"] = "gap" if any(s["status"] == "gap" for s in result["sources"]) else "ok"
         result["fingerprint_changed"] = any(s["fingerprint"]["changed"] for s in result["sources"])
+        if all(s["status"] == "skipped" for s in result["sources"]):
+            # A scheduled run that checked nothing must not look green.
+            result.update(status="gap", error_code="canary_no_sources_checked")
+            logger.error("code=canary_no_sources_checked")
         state.last_runs = [
             *state.last_runs[-7:],
             {
