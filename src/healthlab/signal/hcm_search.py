@@ -15,13 +15,15 @@ from healthlab.signal.source_http import HTMLFetcher
 URL = "https://medinet.hochiminhcity.gov.vn/Search.aspx?key="
 TARGET = "ctl00$plcall$Search1$grvmn"
 VERSION = "hcm-public-search-1"
+SEARCH_TOTAL_ID = "plcall_Search1_lblMessage"
+SEARCH_GRID_ID = "plcall_Search1_grvmn"
 
 
 def search_page(raw: bytes) -> tuple[int, list[tuple[str, str, str]], dict[str, str]]:
     tree = ArticleTree(raw)
     nodes = list(tree.root.nodes())
-    totals = [n for n in nodes if n.attrs.get("id") == "plcall_Search1_lblMessage"]
-    grids = [n for n in nodes if n.attrs.get("id") == "plcall_Search1_grvmn"]
+    totals = [n for n in nodes if n.attrs.get("id") == SEARCH_TOTAL_ID]
+    grids = [n for n in nodes if n.attrs.get("id") == SEARCH_GRID_ID]
     if len(totals) != 1 or len(grids) != 1:
         raise ValueError("Search result containers changed")
     match = re.fullmatch(r"Hệ thống tìm thấy (\d+) kết quả", totals[0].text())

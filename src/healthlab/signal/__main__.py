@@ -25,8 +25,6 @@ logger = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv()
-    configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, default=Path("outputs/signal"))
     parser.add_argument(
@@ -39,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument(
         "--targets", type=Path, default=Path("config/signal_official_probe_targets.json")
     )
+    canary = sub.add_parser("source-canary", help="Check public-source discovery and structure")
+    canary.add_argument("--registry", type=Path, default=Path("config/signal_sources.json"))
+    canary.add_argument("--state", type=Path, default=Path("outputs/signal-canary/state.json"))
+    canary.add_argument("--mindate")
+    canary.add_argument("--maxdate")
     collection = sub.add_parser("collect")
     collection.add_argument("--registry", type=Path, default=Path("config/signal_sources.json"))
     collection.add_argument("--mindate", type=date.fromisoformat)
@@ -60,6 +63,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     restore.add_argument("path", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "source-canary":
+        from healthlab.signal.source_canary import canary_command
+
+        result, code = canary_command(
+            args.registry,
+            args.state,
+            mindate_arg=args.mindate,
+            maxdate_arg=args.maxdate,
+            storage_config=args.storage_config,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return code
+    load_dotenv()
+    configure_logging()
     try:
         if args.storage_config:
             if args.command not in {

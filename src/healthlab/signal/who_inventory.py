@@ -162,6 +162,7 @@ def supplement_speeches(
 
 
 AGEING_URL = "https://www.who.int/health-topics/ageing"
+AGEING_WIDGET_DECLARATION_RE = re.compile(rb'read:\s*"(/api/news/newsitems\?[^"<>]+)"')
 AGEING_OFFICE = "48ddfd0b-6cf8-4498-afc0-e044db8d1c36"
 AGEING_WIDGET_OFFICES = {
     AGEING_OFFICE,
@@ -316,7 +317,7 @@ def supplement_ageing_widget(
             if p["url"] == AGEING_URL and p.get("status") == "completed"
         )
         landing = fetcher.store.read(parent["raw_sha256"])
-        declarations = set(re.findall(rb'read:\s*"(/api/news/newsitems\?[^"<>]+)"', landing))
+        declarations = set(AGEING_WIDGET_DECLARATION_RE.findall(landing))
         if len(declarations) != 1:
             raise ValueError("Ageing news widget declaration missing or ambiguous")
         path = declarations.pop().decode("utf-8")
