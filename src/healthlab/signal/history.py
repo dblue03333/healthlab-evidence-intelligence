@@ -10,8 +10,14 @@ from healthlab.store import json_bytes
 
 
 def source_scope(source: Source) -> JsonObject:
-    """Operational budgets may change without forgetting the same source scope."""
+    """Compare candidate scope across operational changes."""
     value = source.model_dump()
+    # Keep the original scope key for the same HCMC category's explicit first page.
+    if (
+        source.source_id == "hcm_health"
+        and source.url == "https://medinet.hochiminhcity.gov.vn/tin-tuc-su-kien-c1780-p1.aspx"
+    ):
+        value["url"] = "https://medinet.hochiminhcity.gov.vn/tin-tuc-su-kien-c1780.aspx"
     for key in (
         "max_documents",
         "max_article_fetches",
