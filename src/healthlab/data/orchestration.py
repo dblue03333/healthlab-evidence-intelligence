@@ -15,7 +15,7 @@ from typing import Any
 from healthlab import editorial as ed
 from healthlab.data.datasets import read_dataset
 from healthlab.data.orchestration_journal import Journal, OrchestrationError
-from healthlab.data.orchestration_provider import BudgetedProvider
+from healthlab.data.orchestration_provider import FPT_PRICE_ID, FPT_RATES, BudgetedProvider
 from healthlab.data.orchestration_store import DurableRunStore
 from healthlab.data.supervision import supervised_records
 from healthlab.data.weekly_context import canonical, cycle, digest, eligibility
@@ -146,6 +146,13 @@ def validate_request(value: dict[str, Any], now: datetime) -> dict[str, Any]:
         for key in ("main_provider", "recall_provider"):
             if not value[key].get("model") or not value[key].get("max_tokens"):
                 raise ValueError("provider")
+            if pricing["id"] == FPT_PRICE_ID and (
+                value[key].get("provider") != "fpt"
+                or value[key]["model"] not in FPT_RATES
+                or max(FPT_RATES[value[key]["model"]]) > pricing["cost_units_per_million_tokens"]
+                or limits["cost"] > 500_000
+            ):
+                raise ValueError("pricing")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise OrchestrationError("orchestration_request_invalid") from exc
     return {**json.loads(canonical(value)), "cutoff": current["cutoff"]}

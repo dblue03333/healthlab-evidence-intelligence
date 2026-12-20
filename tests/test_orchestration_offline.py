@@ -143,7 +143,7 @@ def test_validation_only_reads_no_environment_secret_or_network(
             None,
             False,
             3,
-            {"status": "waiting", "error_code": "orchestration_collection_missing"},
+            {"status": "waiting", "error_code": "orchestration_collection_not_ready"},
         ),
         (
             "completed",
@@ -384,3 +384,65 @@ def test_editorial_budget_preflight(
         with pytest.raises(OrchestrationError, match="^orchestration_plan_budget_shortfall$"):
             coordinator.editorial(source, native, weekly, "synthetic-prepared")
         load_issue.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("name", "usage", "expected"),
+    [
+        ("DeepSeek-V4.1-Flash", (1000, 100, 1100), 400),
+        ("GLM-5.3-Flash", (1000, 100, 1100), 80),
+        ("GLM-5.3-Flash", (1, 1, 2), 1),
+        ("GLM-5.3-Flash", (None, None, 2), 78644),
+        ("GLM-5.3-Flash", (1000, 1, 1000), None),
+        ("GLM-5.3-Flash", (True, 1, 2), None),
+        ("GLM-5.3-Flash", (100, 16385, 16485), None),
+    ],
+)
+def test_fpt_split_settlement(
+    budget_journal: Journal, name: str, usage: tuple, expected: int | None
+) -> None:
+    from healthlab.data.orchestration_provider import FPT_PRICE_ID
+
+    pins = budget_journal.data["pins"]
+    pins["pricing"] = {"id": FPT_PRICE_ID, "cost_units_per_million_tokens": 1200000}
+    pins["limits"].update(cost=500000, request_tokens=65536, request_cost=78644)
+    counts = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), usage, strict=True))
+    provider = Mock()
+    provider.identity.return_value = {"model": name, "max_tokens": 16384}
+    provider.complete_json.return_value = Completion("{}", name, "stop", counts)
+    model = BudgetedProvider(budget_journal, provider, "recall")
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="token_violation"):
+            model.complete_json([], lambda *_: None, schema={})
+        with pytest.raises(OrchestrationError, match="reconciliation_required"):
+            model.complete_json([], lambda *_: None, schema={})
+        assert budget_journal.attempts()[0][1:] == ("started", None, 65536, 78644)
+    else:
+        model.complete_json([], lambda *_: None, schema={})
+        assert budget_journal.attempts()[0][4] == expected
+    provider.complete_json.assert_called_once()
+
+
+def test_fpt_split_pins_enforce_reservation_and_cap(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from healthlab.data.orchestration_provider import FPT_PRICE_ID
+
+    path = write_validation_request(tmp_path, Path(__file__), Path(__file__), "a" * 64, {"v": 1})
+    pins = json.loads(path.read_bytes())
+    now = datetime.fromisoformat(pins["cutoff"])
+    pins["pricing"].update(id=FPT_PRICE_ID, cost_units_per_million_tokens=1_200_000)
+    pins["limits"].update(cost=500_000, request_tokens=65_536, request_cost=78_644)
+    pins["main_provider"].update(provider="fpt", model="DeepSeek-V4.1-Flash")
+    pins["recall_provider"].update(provider="fpt", model="GLM-5.3-Flash")
+    assert orchestration.validate_request(pins, now) == pins
+    for section, key, value in (
+        ("limits", "cost", 500_001),
+        ("limits", "request_cost", 78_643),
+        ("pricing", "cost_units_per_million_tokens", 1_199_999),
+        ("main_provider", "model", "unpriced"),
+        ("recall_provider", "provider", "unknown"),
+    ):
+        invalid = {**pins, section: {**pins[section], key: value}}
+        with pytest.raises(OrchestrationError, match="request_invalid"):
+            orchestration.validate_request(invalid, now)

@@ -55,3 +55,22 @@ configured model provider. Put runtime credentials in a local `.env` using
 Local workspace references include `STATUS_NEXT.md` for the latest checkpoint,
 `DATA_PIPELINE.md` for data contracts, and `docs/` and `reports/` for runbooks
 and verification evidence.
+
+## Weekly review verification
+
+Weekly v2 assigns a reporting week to its Friday cutoff at 17:00 in
+Asia/Ho_Chi_Minh. A review round keeps its own ID across month and year
+boundaries. Legacy Sunday and v19 records retain their original contracts.
+The coordinator pins its inputs and durable receipts. Keep the embedded
+Worker package separate from the Worker serving the dashboard.
+
+For paired offline checks, set `HEALTHLAB_TEST_REVIEW_WORKER_ROOT` to the
+tested companion's `healthlab-review` directory before running the checks
+above. Standalone runs skip tests that need the companion. Record both
+revisions and the package digest before considering a release.
+
+The supervised coverage helper preserves the original admission. Report
+scope and random controls from the supplemental coverage groups. The
+legacy held bucket includes deliberately selected items. Never infer the
+random control count from that bucket. Applying coverage requires separate
+authorization. It is outside normal offline verification.

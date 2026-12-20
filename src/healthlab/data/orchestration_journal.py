@@ -19,7 +19,10 @@ class OrchestrationError(ValueError):
 
 
 class Journal:
-    def __init__(self, connection: Any, stream: str, operation: str) -> None:
+    def __init__(
+        self, connection: Any, stream: str, operation: str, *, alternate: str | None = None
+    ) -> None:
+        self.alternate = alternate
         self.connection = connection
         self.stream, self.operation = stream, operation
         self.epoch = self.pid = 0
@@ -35,6 +38,26 @@ class Journal:
             raise OrchestrationError("orchestration_busy")
         try:
             with c.transaction():
+                if self.alternate and not existing_only:
+                    # Commit the route and operation together. A competing claim must
+                    # see the winner even after a crash before the first checkpoint.
+                    pair = sorted([self.stream, self.alternate])
+                    key = int(digest(["weekly-route", pair])[:15], 16)
+                    if not c.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()[0]:
+                        raise OrchestrationError("orchestration_busy")
+                    other = f"weekly-v2:{self.alternate}:{pins['cutoff'][:10]}"
+                    if c.execute(
+                        "SELECT 1 FROM healthlab_orchestration.operations "
+                        "WHERE stream_id=%s AND operation_id=%s",
+                        (self.alternate, other),
+                    ).fetchone():
+                        raise OrchestrationError("orchestration_route_conflict")
+                    if c.execute(
+                        "SELECT 1 FROM healthlab_orchestration.attempts "
+                        "WHERE stream_id=%s AND status='started' LIMIT 1",
+                        (self.alternate,),
+                    ).fetchone():
+                        raise OrchestrationError("orchestration_reconciliation_required")
                 self.epoch, self.pid = c.execute(
                     "INSERT INTO healthlab_orchestration.streams(stream_id,epoch,owner_pid,lock_key) VALUES(%s,1,pg_backend_pid(),%s) "
                     "ON CONFLICT(stream_id) DO UPDATE SET epoch=healthlab_orchestration.streams.epoch+1,"

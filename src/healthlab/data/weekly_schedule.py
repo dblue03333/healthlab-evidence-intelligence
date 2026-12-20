@@ -168,7 +168,13 @@ def run_schedule(
             if role == "main":
                 argv.append("--reuse-only")
             if execute:
-                argv.append("--execute")
+                argv.extend(
+                    [
+                        "--execute",
+                        "--alternate-stream",
+                        streams["fallback" if role == "main" else "main"],
+                    ]
+                )
             with redirect_stdout(output):
                 code = runtime(argv)
 
@@ -196,11 +202,18 @@ def run_schedule(
         stream_id=streams["fallback"],
         cutoff=cutoff,
     )
+    if existing is not None and existing["status"] == "busy":
+        return {"status": "waiting", "error_code": "collection_busy"}, 3
     if existing is not None:
         return drive("fallback")
 
     result, code = drive("main")
-    if code != 3 or now < cutoff + timedelta(minutes=template["fallback_after_minutes"]):
+    if (
+        code != 3
+        or result["status"] != "waiting"
+        or result["result"].get("error_code") != "orchestration_collection_missing"
+        or now < cutoff + timedelta(minutes=template["fallback_after_minutes"])
+    ):
         return result, code
     return drive("fallback")
 

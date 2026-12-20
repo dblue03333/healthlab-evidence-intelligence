@@ -53,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Never collect; wait for a stored weekly collection",
     )
+    parser.add_argument("--alternate-stream")
     args = parser.parse_args(argv)
     try:
         now = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
@@ -75,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             if collection is None or collection["status"] != "ready":
                 code = (
                     "orchestration_collection_missing"
-                    if collection is None or collection["status"] == "collected_without_dataset"
+                    if collection is None
                     else "orchestration_collection_not_ready"
                 )
                 print(json.dumps({"status": "waiting", "error_code": code}))
@@ -98,7 +99,9 @@ def main(argv: list[str] | None = None) -> int:
         ):
             workspace = Path(work)
             operation = "weekly-v2:" + pins["stream"] + ":" + pins["cutoff"][:10]
-            journal = Journal(connection, pins["stream"], operation)
+            journal = Journal(
+                connection, pins["stream"], operation, alternate=args.alternate_stream
+            )
 
             def collect(request: dict) -> tuple[RunStore, dict]:
                 storage = storage_from_config(args.storage_config)
