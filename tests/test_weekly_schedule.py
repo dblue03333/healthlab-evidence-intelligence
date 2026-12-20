@@ -251,6 +251,14 @@ def test_outside_window_never_touches_storage_or_runtime(
         pytest.param(
             121, False, False, ("main", "fallback"), [(WAITING, 3), (OK, 0)], id="after-fallback"
         ),
+        pytest.param(
+            121,
+            False,
+            True,
+            ("main",),
+            [({"status": "waiting", "error_code": "orchestration_collection_not_ready"}, 3)],
+            id="no-partial-fallback",
+        ),
         pytest.param(121, False, True, ("main",), [(OK, 0)], id="main-ok"),
         pytest.param(121, False, False, ("main",), [(BLOCKED, 1)], id="main-blocked"),
     ],
@@ -293,7 +301,15 @@ def test_schedule_decision_table(
             "--registry",
             str(paths["registries"][role]),
             *(["--reuse-only"] if role == "main" else []),
-            *(["--execute"] if execute else []),
+            *(
+                [
+                    "--execute",
+                    "--alternate-stream",
+                    STREAMS["fallback" if role == "main" else "main"],
+                ]
+                if execute
+                else []
+            ),
         ]
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert json.loads(path.read_bytes()) == weekly_schedule.build_request(
@@ -412,3 +428,23 @@ def test_stage3_context_copies_cloud_registry(paths: SchedulePaths, tmp_path: Pa
     path = "pipeline/config/signal_sources_cloud.json"
     assert path in manifest["files"]
     assert (output / path).read_bytes() == (root / "config/signal_sources_cloud.json").read_bytes()
+
+
+def test_busy_collector_after_handoff_cannot_start_fallback(
+    template: JsonObject, paths: SchedulePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = CUTOFF + timedelta(minutes=121)
+    registry = Registry.model_validate_json(paths["registries"]["fallback"].read_bytes())
+    storage = stored_weekly_storage(
+        tmp_path / "busy",
+        registry,
+        cycle(now, STREAMS["fallback"]),
+        collection_status=None,
+        busy=True,
+    )
+    monkeypatch.setattr(weekly_schedule, "storage_from_config", lambda _: storage)
+    runtime = Mock()
+    assert weekly_schedule.run_schedule(
+        template, now=now, execute=True, runtime=runtime, **paths
+    ) == ({"status": "waiting", "error_code": "collection_busy"}, 3)
+    runtime.assert_not_called()

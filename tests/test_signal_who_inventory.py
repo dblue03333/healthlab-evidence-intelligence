@@ -493,3 +493,29 @@ def test_explicit_larger_response_limit_remains_bounded(tmp_path):
         assert fetched == raw
         with pytest.raises(ValueError, match="Response limit"):
             HTMLFetcher(client, store, POLICY, max_bytes=32_000_001)
+
+
+def test_ageing_english_function_declaration() -> None:
+    from healthlab.signal.who_inventory import ageing_widget_declarations, ageing_widget_limit
+
+    site = "15210d59-ad60-47ff-a542-7ed76645f0c7"
+    suffix = urlencode({k: v for k, v in AGEING_QUERY_NEW.items() if k.startswith("$")})
+    raw = (
+        "<script>(function (listId, tmplId, pageCulture, defaultCulture, pageDetailsUrl, "
+        "defaultCultureDetailsUrl) { transport: { read: { url: function () { "
+        'return "/api/news/newsitems?sf_provider=OpenAccessDataProvider&sf_culture=" '
+        '+ (useDefaultCulture ? defaultCulture : pageCulture) + "&sf_site='
+        + site
+        + "&"
+        + suffix
+        + '"; } } } })("a", "b", "en", "en", '
+        '"https://www.who.int/news/item", "https://www.who.int/news/item");</script>'
+    ).encode()
+    (path,) = ageing_widget_declarations(raw)
+    assert ageing_widget_limit(path.decode()) == 2
+    assert not ageing_widget_declarations(raw.replace(b'"en"', b'"fr"', 1))
+    assert not ageing_widget_declarations(raw.replace(b"pageCulture)", b"evil())"))
+    assert len(set(ageing_widget_declarations(raw + ageing_declaration(AGEING_QUERY_OLD)))) == 2
+    for unsafe in (path.decode().replace(site, "unknown"), path.decode() + "&sf_site=" + site):
+        with pytest.raises(ValueError):
+            ageing_widget_limit(unsafe)

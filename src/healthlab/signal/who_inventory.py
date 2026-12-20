@@ -163,6 +163,44 @@ def supplement_speeches(
 
 AGEING_URL = "https://www.who.int/health-topics/ageing"
 AGEING_WIDGET_DECLARATION_RE = re.compile(rb'read:\s*"(/api/news/newsitems\?[^"<>]+)"')
+AGEING_SITE = "15210d59-ad60-47ff-a542-7ed76645f0c7"
+_DYNAMIC_WIDGET = re.compile(
+    rb"read:\s*\{\s*url:\s*function\s*\(\s*\)\s*\{\s*return\s+"
+    rb'"(/api/news/newsitems\?sf_provider=OpenAccessDataProvider&sf_culture=)"'
+    rb"\s*\+\s*\(useDefaultCulture\s*\?\s*defaultCulture\s*:\s*pageCulture\)"
+    rb'\s*\+\s*"(&sf_site=[^"<>]+)"\s*;\s*\}\s*\}'
+)
+_WIDGET_CALL = re.compile(
+    rb'\}\)\("[\w-]+",\s*"[\w-]+",\s*"en",\s*"en",\s*'
+    rb'"https://www\.who\.int/news/item",\s*"https://www\.who\.int/news/item"\);\s*\Z'
+)
+
+
+def ageing_widget_declarations(raw: bytes) -> list[bytes]:
+    """Read the known English widget without executing page JavaScript."""
+    paths = AGEING_WIDGET_DECLARATION_RE.findall(raw)
+    for script in raw.split(b"<script")[1:]:
+        body = script.partition(b"</script>")[0]
+        if b"/api/news/newsitems?" not in body or b"useDefaultCulture" not in body:
+            continue
+        matches = list(_DYNAMIC_WIDGET.finditer(body))
+        if not matches and AGEING_WIDGET_DECLARATION_RE.search(body):
+            continue
+        signature = (
+            b"(function (listId, tmplId, pageCulture, defaultCulture, "
+            b"pageDetailsUrl, defaultCultureDetailsUrl)"
+        )
+        if (
+            len(matches) != 1
+            or body.count(b"/api/news/newsitems?") != 1
+            or signature not in body[: matches[0].start()]
+            or not _WIDGET_CALL.search(body, matches[0].end())
+        ):
+            return []
+        paths.append(matches[0][1] + b"en" + matches[0][2])
+    return paths
+
+
 AGEING_OFFICE = "48ddfd0b-6cf8-4498-afc0-e044db8d1c36"
 AGEING_WIDGET_OFFICES = {
     AGEING_OFFICE,
@@ -192,7 +230,8 @@ def ageing_widget_limit(path: str) -> int:
         or "#" in path
         or any(ord(char) < 32 or ord(char) == 127 for char in path)
         or len(pairs) != len(query)
-        or query.keys() != AGEING_QUERY.keys()
+        or query.keys() - {"sf_site"} != AGEING_QUERY.keys()
+        or query.get("sf_site", AGEING_SITE) != AGEING_SITE
     ):
         raise ValueError("Ageing widget endpoint or parameters changed")
     fields = {field.strip() for field in query["$select"].split(",")}
@@ -317,7 +356,7 @@ def supplement_ageing_widget(
             if p["url"] == AGEING_URL and p.get("status") == "completed"
         )
         landing = fetcher.store.read(parent["raw_sha256"])
-        declarations = set(AGEING_WIDGET_DECLARATION_RE.findall(landing))
+        declarations = set(ageing_widget_declarations(landing))
         if len(declarations) != 1:
             raise ValueError("Ageing news widget declaration missing or ambiguous")
         path = declarations.pop().decode("utf-8")

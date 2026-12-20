@@ -81,8 +81,10 @@ def find_friday_collection(
     try:
         with state.runner_lock():
             collection = _matching_collection(storage, registry, question, context["cycle_id"])
-            if collection is None or collection["status"] == "running":
+            if collection is None:
                 return None
+            if collection["status"] == "running":
+                return {"status": "running"}
             collection_id = collection["run_id"]
             return _completed_dataset_summary(storage, collection_id, question) or {
                 "status": "collected_without_dataset",
@@ -91,7 +93,7 @@ def find_friday_collection(
     except IngestionError as exc:
         # The nonblocking runner lock is unavailable while a writer holds it.
         if exc.code == "collection_busy":
-            return None
+            return {"status": "busy"}
         raise
 
 

@@ -94,8 +94,8 @@ def stored_weekly_storage(
     ("collection_status", "dataset_status", "busy", "expected"),
     [
         (None, None, False, None),
-        ("running", None, False, None),
-        ("running", None, True, None),
+        ("running", None, False, {"status": "running"}),
+        ("running", None, True, {"status": "busy"}),
         (
             "completed",
             None,

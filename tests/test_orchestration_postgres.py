@@ -831,3 +831,91 @@ def test_sender_existing_only_claim_never_creates_operation(context):
     )
     with j.claim(c["request"]):
         assert j.data["state"] == "claimed"
+
+
+@pytest.mark.parametrize("winner", ["main", "fallback"])
+def test_weekly_route_survives_overlap_crash_and_restart(winner: str) -> None:
+    dsn = os.environ.get("HEALTHLAB_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Requires owned orchestration.postgres.mjs fixture")
+    import psycopg
+
+    suffix = uuid4().hex
+    first = winner + suffix
+    second = ("fallback" if winner == "main" else "main") + suffix
+    pins = {"cutoff": "2026-12-18T17:00:00+07:00"}
+    op = f"weekly-v2:{first}:2026-12-18"
+    with psycopg.connect(dsn, autocommit=True) as rival:
+        other = Journal(rival, second, f"weekly-v2:{second}:2026-12-18", alternate=first)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            with Journal(conn, first, op, alternate=second).claim(pins):
+                with pytest.raises(OrchestrationError, match="route_conflict"), other.claim(pins):
+                    pytest.fail("duplicate dispatch")
+                conn.close()
+        with psycopg.connect(dsn, autocommit=True) as restart:
+            with Journal(restart, first, op, alternate=second).claim(pins) as resumed:
+                assert resumed.data["state"] == "claimed"
+                resumed.data["state"] = "complete"
+                resumed.save()
+        with pytest.raises(OrchestrationError, match="route_conflict"), other.claim(pins):
+            pytest.fail("late duplicate dispatch")
+
+
+def test_late_scheduler_cannot_dispatch_after_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context: dict
+) -> None:
+    from healthlab.data import weekly_schedule
+    from healthlab.data.weekly_context import cycle
+
+    request = context["request"]
+    streams = {"main": request["stream"], "fallback": "fallback-" + uuid4().hex}
+    template = {
+        **request,
+        "streams": streams,
+        "opens_after_minutes": 0,
+        "due_after_minutes": 1440,
+        "fallback_after_minutes": 120,
+        "source_config_sha256": dict.fromkeys(streams.values(), "a" * 64),
+    }
+    registry = Path("config/signal_sources.json")
+    monkeypatch.setattr(weekly_schedule, "storage_from_config", lambda _: None)
+    monkeypatch.setattr(weekly_schedule.weekly, "find_friday_collection", lambda *a, **kw: None)
+    dispatched = []
+
+    def runtime(argv: list[str]) -> int:
+        pins = json.loads(Path(argv[1]).read_bytes())
+        stream = pins["stream"]
+        if dispatched and stream == streams["main"]:
+            print(
+                json.dumps({"status": "waiting", "error_code": "orchestration_collection_missing"})
+            )
+            return 3
+        operation = cycle(NOW, stream)["cycle_id"]
+        journal = Journal(
+            context["connection"],
+            stream,
+            operation,
+            alternate=argv[argv.index("--alternate-stream") + 1],
+        )
+        with journal.claim(pins):
+            dispatched.append(stream)
+            journal.data["state"] = "complete"
+            journal.save()
+        print(json.dumps({"status": "complete"}))
+        return 0
+
+    def tick() -> int:
+        return weekly_schedule.run_schedule(
+            template,
+            now=NOW.replace(hour=20),
+            worker_root=tmp_path,
+            storage_config=tmp_path,
+            registries=dict.fromkeys(streams, registry),
+            execute=True,
+            runtime=runtime,
+        )[1]
+
+    assert tick() == 0
+    with pytest.raises(OrchestrationError, match="route_conflict"):
+        tick()
+    assert dispatched == [streams["main"]]
