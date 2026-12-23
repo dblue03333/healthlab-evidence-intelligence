@@ -7,7 +7,7 @@ import logging
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from healthlab.data.orchestration_journal import Journal, OrchestrationError
 from healthlab.data.orchestration_provider import FPT_PRICE_ID, FPT_RATES, BudgetedProvider
 from healthlab.data.orchestration_store import DurableRunStore
 from healthlab.data.supervision import supervised_records
-from healthlab.data.weekly_context import canonical, cycle, digest, eligibility
+from healthlab.data.weekly_context import canonical, cycle, digest, eligibility, withheld
 from healthlab.editorial import issue, recall, runs
 from healthlab.models import IngestionError
 from healthlab.provider import Provider
@@ -27,6 +27,21 @@ from healthlab.store import RunStore
 logger = logging.getLogger(__name__)
 VERSION = "healthlab-weekly-orchestration-1"
 PROJECTION = "healthlab-native-review-projection-1"
+FPT_COST_CEILING = 1_000_000  # Micro-USD. The owner sets each week's lower limit.
+# Only these fixed codes from the admin adapter may reach the operator.
+ADMIN_CODES = frozenset(
+    {
+        "invalid_roster",
+        "policy_mismatch",
+        "policy_not_active",
+        "stream_mismatch",
+        "mapping_mismatch",
+        "weekly_history_unavailable",
+        "weekly_history_mismatch",
+        "weekly_history_conflict",
+        "weekly_membership_mismatch",
+    }
+)
 
 
 def round_id(operation: str) -> str:
@@ -150,7 +165,7 @@ def validate_request(value: dict[str, Any], now: datetime) -> dict[str, Any]:
                 value[key].get("provider") != "fpt"
                 or value[key]["model"] not in FPT_RATES
                 or max(FPT_RATES[value[key]["model"]]) > pricing["cost_units_per_million_tokens"]
-                or limits["cost"] > 500_000
+                or limits["cost"] > FPT_COST_CEILING
             ):
                 raise ValueError("pricing")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -183,8 +198,13 @@ class NodeAdmin:
         try:
             response = json.loads(result.stdout)
             if result.returncode or response.get("error"):
-                raise OrchestrationError("orchestration_admin_failed")
+                code = response.get("error")
+                raise OrchestrationError(
+                    "orchestration_admin_" + (code if code in ADMIN_CODES else "failed")
+                )
             return response["result"]
+        except OrchestrationError:
+            raise
         except (ValueError, KeyError) as exc:
             raise OrchestrationError("orchestration_admin_failed") from exc
 
@@ -263,7 +283,9 @@ class Coordinator:
 
     def _run_owned(self, pins: dict[str, Any], workspace: Path, now: datetime) -> dict[str, Any]:
         j, data = self.j, self.j.data
-        data.setdefault("expires_at", time.time() + pins["limits"]["seconds"])
+        # The allowance is per invocation, so a run resumed after a repair is not already
+        # expired. Call, token and money caps and due_at still bound the whole operation.
+        data["expires_at"] = time.time() + pins["limits"]["seconds"]
         j.save()
         self.checkpoint("claimed")
         # Unknown attempts are never replayed even if native's own retry would allow it.
@@ -326,6 +348,9 @@ class Coordinator:
                 dataset,
                 records,
             )
+            data["withheld"] = withheld(data["context"], records)
+            if data["withheld"]:
+                logger.warning("Weekly run withheld %d articles", len(data["withheld"]))
             self.mark("history_bound")
         w = data["context"]
         prep = prepare_module(self.worker)
@@ -469,12 +494,28 @@ class Coordinator:
         run_id = data["native_run_id"]
         # A cached model receipt permits a started native job to validate that same
         # receipt again. A missing receipt means the provider was never dispatched.
+        # A failed job without an answer is safe to prepare again: unknown dispatches were
+        # refused above. An answer that failed validation needs an explicit recovery.
+        replaced = {
+            r["content_sha256"] for r in data.get("recoveries", []) if "content_sha256" in r
+        }
         for job in runs.jobs(native, native.load(run_id)):
             if job["status"] == "failed":
-                raise OrchestrationError("orchestration_native_failed")
-            if job["status"] == "started":
-                job["status"] = "prepared"
-                native.save(job)
+                if "content_sha256" in job and job["content_sha256"] not in replaced:
+                    raise OrchestrationError("orchestration_native_failed")
+                for key in (
+                    "error_code",
+                    "diagnostic",
+                    "content_sha256",
+                    "actual_model",
+                    "finish_reason",
+                    "usage",
+                ):
+                    job.pop(key, None)
+            elif job["status"] != "started":
+                continue
+            job["status"] = "prepared"
+            native.save(job)
         for role in ("classify", "scope"):
             native.begin(role)
             if role == "scope":
@@ -488,14 +529,18 @@ class Coordinator:
                 workers=1,
                 max_calls=limits["calls"],
             )
-            if any(
-                job["status"] != "completed"
-                for job in runs.jobs(native, native.load(run_id))
-                if job["role"] == role
-            ):
-                raise OrchestrationError("orchestration_native_failed")
+            self.require_completed(native, role)
             self.checkpoint(role + "_complete")
         native.begin("recall")
+        if recall_id := native.load(run_id).get("recall_check_id"):
+            record = native.load(recall_id)
+            for document_id, result in list(record["results"].items()):
+                if result["status"] == "failed" and (
+                    "content_sha256" not in result or result["content_sha256"] in replaced
+                ):
+                    del record["results"][document_id]
+                    record["calls"] -= 1
+            native.save(record)
         record = recall.check(
             native,
             run_id,
@@ -503,7 +548,9 @@ class Coordinator:
             max_calls=limits["calls"],
         )
         if record["status"] != "completed":
-            raise OrchestrationError("orchestration_recall_incomplete")
+            raise OrchestrationError(
+                self.stable_code(record["results"].values(), "orchestration_recall_incomplete")
+            )
         self.checkpoint("recall_complete")
         native.begin("draft")
         with native.batch():
@@ -516,14 +563,28 @@ class Coordinator:
             workers=1,
             max_calls=limits["calls"],
         )
-        if any(job["status"] != "completed" for job in runs.jobs(native, native.load(run_id))):
-            raise OrchestrationError("orchestration_native_failed")
+        self.require_completed(native, None)
         native.begin("issue")
         with native.batch():
             made = issue.create_issue(native, source, run_id)
             data["issue_id"], data["editorial_complete"] = made["run_id"], True
             data["state"] = "editorial_complete"
         self.checkpoint("editorial_complete")
+
+    def require_completed(self, native: DurableRunStore, role: str | None) -> None:
+        found = [
+            job
+            for job in runs.jobs(native, native.load(self.j.data["native_run_id"]))
+            if role in (None, job["role"])
+        ]
+        if any(job["status"] != "completed" for job in found):
+            raise OrchestrationError(self.stable_code(found, "orchestration_native_failed"))
+
+    @staticmethod
+    def stable_code(results: Iterable[dict[str, Any]], default: str) -> str:
+        """Prefer the journal's own reason, such as an exhausted budget, over a generic one."""
+        codes = (str(r.get("error_code") or "") for r in results if r["status"] == "failed")
+        return next((code for code in codes if code.startswith("orchestration_")), default)
 
     def project(self, native: DurableRunStore, index: dict) -> list[dict]:
         if not index["articles"]:
@@ -637,6 +698,8 @@ class Coordinator:
             "issue_id": data.get("issue_id"),
             "model_attempts": len(attempts),
             "unknown_attempts": sum(r[1] != "completed" for r in attempts),
+            "recovered_attempts": len(data.get("recoveries", [])),
+            "withheld_articles": data.get("withheld", []),
             "reserved_tokens": sum(r[3] for r in attempts),
             "reserved_cost_units": sum(r[4] for r in attempts),
         }

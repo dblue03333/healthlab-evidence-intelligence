@@ -448,3 +448,29 @@ def test_busy_collector_after_handoff_cannot_start_fallback(
         template, now=now, execute=True, runtime=runtime, **paths
     ) == ({"status": "waiting", "error_code": "collection_busy"}, 3)
     runtime.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("result", "code", "exit_code"),
+    [
+        ({"status": "waiting", "error_code": "collection_busy"}, 3, 0),
+        ({"status": "waiting", "error_code": "collection_busy"}, 1, 1),
+        ({"status": "blocked", "error_code": "orchestration_busy"}, 3, 3),
+        ({"status": "blocked", "error_code": "schedule_failed"}, 1, 1),
+    ],
+)
+def test_only_waiting_is_a_quiet_exit(
+    template: JsonObject,
+    paths: SchedulePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    result: JsonObject,
+    code: int,
+    exit_code: int,
+) -> None:
+    path = tmp_path / "template.json"
+    path.write_text(json.dumps(template), encoding="utf-8")
+    monkeypatch.setattr(weekly_schedule, "run_schedule", lambda *a, **kw: (result, code))
+    assert weekly_schedule.main(cli_args("run", path, paths)) == exit_code
+    assert json.loads(capsys.readouterr().out) == result

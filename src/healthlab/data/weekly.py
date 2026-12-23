@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -49,6 +50,7 @@ def run_friday(
     stream_id: str,
     cutoff: datetime | None = None,
     client: httpx.Client | None = None,
+    collection_operation: str | None = None,
 ) -> JsonObject:
     context = cycle(now, stream_id, cutoff)
     window = context["capture_window"]
@@ -57,8 +59,9 @@ def run_friday(
         registry,
         date.fromisoformat(window["mindate"]),
         date.fromisoformat(window["maxdate"]),
-        context["cycle_id"],
+        _collection_operation(context["cycle_id"], collection_operation),
         client,
+        reuse_only=collection_operation is not None,
     )
     return {**result, "weekly_cycle": context}
 
@@ -70,17 +73,19 @@ def find_friday_collection(
     now: datetime,
     stream_id: str,
     cutoff: datetime | None = None,
+    collection_operation: str | None = None,
 ) -> JsonObject | None:
     """Look up a stored Friday collection and its dataset without collecting."""
     context = cycle(now, stream_id, cutoff)
     window = context["capture_window"]
+    operation = _collection_operation(context["cycle_id"], collection_operation)
     question = {"mindate": window["mindate"], "maxdate": window["maxdate"]}
     state = storage.state
     if not isinstance(state, PostgresCollectionState):
         raise ValueError("Weekly cloud collection requires PostgreSQL state")
     try:
         with state.runner_lock():
-            collection = _matching_collection(storage, registry, question, context["cycle_id"])
+            collection = _matching_collection(storage, registry, question, operation)
             if collection is None:
                 return None
             if collection["status"] == "running":
@@ -95,6 +100,15 @@ def find_friday_collection(
         if exc.code == "collection_busy":
             return {"status": "busy"}
         raise
+
+
+def _collection_operation(cycle_id: str, override: str | None) -> str:
+    """Use the cycle's own collection, or one repair of that same cycle named by an operator."""
+    if override is None:
+        return cycle_id
+    if not re.fullmatch(re.escape(f"repair:{cycle_id}:") + r"[a-z0-9][a-z0-9-]{0,63}", override):
+        raise IngestionError("weekly_lineage", "Repair does not belong to this weekly cycle")
+    return override
 
 
 def _matching_collection(
@@ -133,6 +147,8 @@ def _run_window(
     end: date,
     operation: str,
     client: httpx.Client | None,
+    *,
+    reuse_only: bool = False,
 ) -> JsonObject:
     state = storage.state
     if not isinstance(state, PostgresCollectionState):
@@ -143,6 +159,8 @@ def _run_window(
     question = {"mindate": start.isoformat(), "maxdate": end.isoformat()}
     with state.runner_lock():
         collection = _matching_collection(storage, registry, question, operation)
+        if reuse_only and (collection is None or collection["status"] == "running"):
+            raise IngestionError("weekly_lineage", "The named repair is not a finished collection")
         if collection is not None:
             if collection["status"] == "running":
                 logger.info("Resuming weekly collection %s", collection["run_id"])

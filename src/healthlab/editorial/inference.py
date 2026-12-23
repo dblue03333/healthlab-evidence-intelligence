@@ -27,7 +27,7 @@ from healthlab.editorial.runs import allocated_calls, jobs, load
 from healthlab.editorial.scope import validate_scope
 from healthlab.models import IngestionError
 from healthlab.pipeline import audit_writer
-from healthlab.provider import Provider
+from healthlab.provider import Provider, stops_batch
 from healthlab.signal.diagnostics import Span, exception_diagnostic
 from healthlab.store import RunStore, json_bytes
 
@@ -132,12 +132,9 @@ def run_calls(
                         invalid_outputs += 1
                         if invalid_outputs >= 3:
                             stop.set()
-                if getattr(exc, "code", "") in {
-                    "provider_auth",
-                    "provider_quota_or_rate",
-                    "editorial_model_identity",
-                    "provider_envelope",
-                }:
+                if stops_batch(job["error_code"]) or (
+                    job["error_code"] == "editorial_model_identity"
+                ):
                     stop.set()
                 if not isinstance(exc, Exception):
                     stop.set()

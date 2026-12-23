@@ -320,13 +320,33 @@ def test_native_evidence_gate_is_reused_and_failure_text_is_not_exposed(tmp_path
     command.update(
         action="revise", payload={"expected_version": issue["issue_sha256"], "content": content}
     )
-    assert call(bridge, command) == (422, {"status": "invalid_issue"})
+    assert call(bridge, command) == (422, {"status": "evidence_outside_issue"})
     assert store.load(issue["run_id"])["issue_sha256"] == before["issue_sha256"]
     command.update(
         action="promote",
         payload={"expected_version": issue["issue_sha256"], "document_id": "not-in-run"},
     )
-    assert call(bridge, command) == (422, {"status": "invalid_issue"})
+    assert call(bridge, command) == (422, {"status": "article_not_in_run"})
+
+
+def test_owner_refusals_have_codes_and_change_nothing(tmp_path, monkeypatch):
+    store, issue, bridge, command = setup(tmp_path, monkeypatch)
+    _, preview = call(bridge, command)
+    before = store.load(issue["run_id"])
+    version = issue["issue_sha256"]
+    blank = {**preview["content"], "title": ""}
+    command.update(action="revise", payload={"expected_version": version, "content": blank})
+    assert call(bridge, command) == (422, {"status": "issue_fields_invalid"})
+    in_issue = preview["evidence"][0]["document_id"]
+    command.update(action="promote", payload={"expected_version": version, "document_id": in_issue})
+    assert call(bridge, command) == (422, {"status": "article_already_in_issue"})
+    monkeypatch.setattr(native, "_time_dated", lambda _: True)
+    monkeypatch.setattr(native, "time_word_findings", lambda _: [("title", "hôm nay")])
+    assert call(bridge, approval_command(command, version)) == (
+        422,
+        {"status": "relative_time_words"},
+    )
+    assert store.load(issue["run_id"]) == before
 
 
 def test_no_send_actor_override_store_path_or_cross_dataset_action(tmp_path, monkeypatch):

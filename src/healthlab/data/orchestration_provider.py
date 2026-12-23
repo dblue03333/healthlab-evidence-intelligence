@@ -8,7 +8,8 @@ from typing import Any
 
 from healthlab.data.orchestration_journal import Journal, OrchestrationError
 from healthlab.data.weekly_context import canonical, digest
-from healthlab.provider import Audit, Completion, Provider
+from healthlab.models import IngestionError
+from healthlab.provider import UNPROCESSED_CODES, Audit, Completion, Provider
 
 # Micro-USD per million tokens, input and output. Change the ID with any rate.
 FPT_PRICE_ID = "fpt-split-20261217-micro-usd"
@@ -16,6 +17,8 @@ FPT_RATES = {
     "DeepSeek-V4.1-Flash": (280_000, 1_200_000),
     "GLM-5.3-Flash": (60_000, 200_000),
 }
+# Waits before resending a request that the provider certainly did not process.
+RETRY_SECONDS = (5, 30)
 
 
 def split_charge(model: str, usage: dict[str, Any], output_limit: int) -> int | None:
@@ -39,12 +42,44 @@ class BudgetedProvider:
         provider: Provider,
         role: str,
         checkpoint: Callable[[str], None] = lambda _: None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.journal, self.provider, self.role = journal, provider, role
-        self.checkpoint = checkpoint
+        self.checkpoint, self.sleep = checkpoint, sleep
 
     def identity(self) -> dict[str, Any]:
         return self.provider.identity()
+
+    def _dispatch(
+        self, attempt: str, messages: list[dict], audit: Audit, schema: dict
+    ) -> Completion:
+        """Resend only requests that the provider certainly did not process."""
+        for wait in (*RETRY_SECONDS, None):
+            try:
+                return self.provider.complete_json(messages, audit, schema=schema)
+            except IngestionError as exc:
+                if exc.code not in UNPROCESSED_CODES:
+                    raise
+                if (
+                    exc.code == "provider_auth"
+                    or wait is None
+                    or time.time() + wait > self.journal.data["expires_at"]
+                ):
+                    # Free the request so the next run can send it without an operator.
+                    self.journal.supersede(
+                        attempt, kind="not_sent", reason=exc.code, actor="runtime"
+                    )
+                    raise OrchestrationError("orchestration_" + exc.code) from None
+                self.sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _check_model(self, completion: Completion) -> Completion:
+        if (
+            self.journal.data["pins"]["pricing"].get("id") == FPT_PRICE_ID
+            and completion.actual_model != self.identity()["model"]
+        ):
+            raise OrchestrationError("orchestration_provider_model_mismatch")
+        return completion
 
     def complete_json(self, messages: list[dict], audit: Audit, *, schema: dict) -> Completion:
         j = self.journal
@@ -60,13 +95,13 @@ class BudgetedProvider:
             or len(canonical([messages, schema])) + output + 512 > limits["request_tokens"]
         ):
             raise OrchestrationError("orchestration_request_token_bound")
-        attempt = digest([self.role, self.identity(), messages, schema])
+        attempt = j.current_attempt(digest([self.role, self.identity(), messages, schema]))
         old = j.reserve(attempt, limits)
         if old:
-            return Completion(**json.loads(j.read(old)))
+            return self._check_model(Completion(**json.loads(j.read(old))))
         # Any exception or process loss after reservation leaves a charged unknown.
         # It deliberately blocks every subsequent automatic provider dispatch.
-        completion = self.provider.complete_json(messages, audit, schema=schema)
+        completion = self._dispatch(attempt, messages, audit, schema)
         usage = completion.usage
         tokens = usage.get("total_tokens")
         if tokens is not None and (
@@ -77,9 +112,12 @@ class BudgetedProvider:
         split = pricing.get("id") == FPT_PRICE_ID
         if split:
             model = self.identity()["model"]
-            if completion.actual_model != model or model not in FPT_RATES:
-                raise OrchestrationError("orchestration_provider_mismatch")
-            cost = split_charge(model, usage, output)
+            # An unexpected model has an unknown price: settle the full reservation, then stop.
+            cost = (
+                split_charge(model, usage, output)
+                if completion.actual_model == model and model in FPT_RATES
+                else None
+            )
         else:
             cost = None
         if cost is not None and tokens is not None:
@@ -95,7 +133,7 @@ class BudgetedProvider:
             attempt, asdict(completion), charged_tokens=charged_tokens, charged_cost=charged_cost
         )
         self.checkpoint(self.role + "_receipt")
-        return completion
+        return self._check_model(completion)
 
     def complete(self, messages: list[dict], audit: Audit) -> Completion:
         raise OrchestrationError("orchestration_closed_schema_required")

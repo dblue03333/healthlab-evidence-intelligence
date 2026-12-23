@@ -326,7 +326,6 @@ def _connection_factory(environ: Mapping[str, str]) -> Callable[[], Any]:
             dbname=name,
             user=user,
             password=password,
-            service="",
             autocommit=True,
             sslmode="verify-full",
             sslrootcert="/etc/ssl/certs/ca-certificates.crt",

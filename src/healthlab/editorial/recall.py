@@ -34,7 +34,7 @@ from healthlab.editorial.runs import jobs, load
 from healthlab.editorial.scope import validate_scope
 from healthlab.models import IngestionError
 from healthlab.pipeline import audit_writer
-from healthlab.provider import FPTProvider, Provider
+from healthlab.provider import FPTProvider, Provider, stops_batch
 from healthlab.store import RunStore, json_bytes
 
 VERSION = "recall-check-1"
@@ -134,6 +134,8 @@ def check(store: RunStore, run_id: str, provider: Provider, *, max_calls=None) -
                     assessment_sha256=store.put(json_bytes(assessment)),
                 )
             store.save(record)
+            if stops_batch(result.get("error_code", "")):
+                break
         done = sum(r.get("status") == "completed" for r in record["results"].values())
         record["status"] = "completed" if done == len(wanted) else "partial"
         record["finished_at"] = utc_now()

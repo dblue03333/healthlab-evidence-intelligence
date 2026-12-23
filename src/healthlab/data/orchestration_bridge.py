@@ -75,8 +75,11 @@ def bridge_application(
             # Transport/driver exceptions can include DSNs or parameters. Never
             # hand those exceptions to an HTTP server's default error renderer.
             logger.error("editorial_host_failure type=%s", type(exc).__name__)
-            body = [json.dumps({"status": "editorial_bridge_unavailable"}).encode()]
-            status = "503 Service Unavailable"
+            # Only the claim raises "busy", before the command can read or write.
+            busy = isinstance(exc, OrchestrationError) and exc.code == "orchestration_busy"
+            code = "editor_busy" if busy and not responses else "editorial_bridge_unavailable"
+            body = [json.dumps({"status": code}).encode()]
+            status = "409 Conflict" if code == "editor_busy" else "503 Service Unavailable"
             headers = [
                 ("Content-Type", "application/json; charset=utf-8"),
                 ("Cache-Control", "private, no-store"),

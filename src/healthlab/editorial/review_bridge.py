@@ -180,6 +180,8 @@ class EditorialBridge:
             return 409, {"status": "revision_conflict"}
         except BridgeError as exc:
             return exc.status, {"status": exc.code}
+        except native.IssueRuleError as exc:
+            return 422, {"status": exc.code}
         except (ValueError, KeyError, TypeError, IngestionError):
             # Native validators may embed source passages in messages. Expose none.
             return 422, {"status": "invalid_issue"}

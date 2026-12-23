@@ -278,9 +278,12 @@ code-resolved from the publication year and must still belong to this fact's eve
 """
     if version in PUBLICATION_WINDOW_VERSIONS and role == "draft":
         instruction += PUBLICATION_WINDOW_DRAFT
-    content: JsonObject = {"reporting_window": window}
+    content: JsonObject = {
+        "reporting_window": {k: v for k, v in window.items() if k != "weekly_context"}
+    }
     if "weekly_context" in window:
-        content["weekly_context"] = window["weekly_context"]
+        # The admission history grows every week and is no evidence for the model.
+        content["weekly_context"] = {"cycle": window["weekly_context"]["cycle"]}
         instruction += "\nPrevious-cycle supplements must carry the explicit label Bổ sung từ kỳ trước and exact original publication-date attribution. Event dates retain nominal reporting meaning. Never invent publication dates from selection/update dates."
     if article is not None:
         content["article"] = {

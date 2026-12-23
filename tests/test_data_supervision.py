@@ -268,7 +268,7 @@ def test_pilot_interruption_records_incident_and_resume_keeps_review_gate(tmp_pa
 
 
 def test_pilot_preserves_original_failure_when_incident_persistence_also_fails(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, caplog
 ):
     from tests.test_data_pilot import execute, transport
 
@@ -282,7 +282,7 @@ def test_pilot_preserves_original_failure_when_incident_persistence_also_fails(
     client, _ = transport()
     with client, pytest.raises(KeyboardInterrupt):
         execute(RunStore(tmp_path), client, on_started=interrupt)
-    assert "incident_persistence_failed" in capsys.readouterr().err
+    assert "incident_persistence_failed" in caplog.text
 
 
 def test_cli_incident_review_and_html_snapshot_do_not_overwrite_evidence(tmp_path, capsys):

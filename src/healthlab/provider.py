@@ -14,6 +14,18 @@ from healthlab.models import IngestionError
 
 Audit = Callable[[JsonObject, bytes | None], None]
 
+# The provider certainly did not process these requests, so they may be sent again.
+UNPROCESSED_CODES = frozenset({"provider_not_sent", "provider_auth", "provider_quota_or_rate"})
+
+
+def stops_batch(code: str) -> bool:
+    """Whether every later call in the same batch would fail for the same reason."""
+    return (
+        code in UNPROCESSED_CODES
+        or code == "provider_envelope"
+        or code.startswith("orchestration_")
+    )
+
 
 def json_schema_format(schema: JsonObject) -> JsonObject:
     if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
@@ -158,7 +170,9 @@ class FPTProvider:
             raise
         except httpx.TransportError as exc:
             code = (
-                "provider_timeout"
+                "provider_not_sent"  # No connection was made, so no request left this process.
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                else "provider_timeout"
                 if isinstance(exc, httpx.TimeoutException)
                 else "provider_transport"
             )

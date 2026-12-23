@@ -252,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
                 registries=registries,
                 execute=args.execute,
             )
+            if (code, result["status"]) == (3, "waiting"):
+                # The hourly job only looked too early. Cloud Run alerts on any other exit
+                # code, and weekly_watch reports a week that waits too long.
+                code = 0
     except Exception as exc:
         # Config, storage and runtime errors may contain reviewer or credential data.
         error_code = str(exc) if isinstance(exc, OrchestrationError) else "schedule_failed"

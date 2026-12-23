@@ -102,7 +102,12 @@ def test_cumulative_changed_hcmc_selection_is_date_valid_and_retains_capture_his
             "selection_date_basis": "article_modified",
             "body": "changed synthetic body",
         },
-        {"document_id": "freshB", "publication_date": "2026-12-12", "selection_date": "2026-12-12"},
+        {
+            "document_id": "freshB",
+            "publication_date": "2026-12-12",
+            "selection_date": "2026-12-12",
+            "body": "fresh synthetic body",
+        },
     ]
     third = datetime.fromisoformat("2026-12-18T17:00:00+07:00")
     before = copy.deepcopy(records)
@@ -351,7 +356,11 @@ def test_native_prepare_classify_packet_recall_promote_writer_issue_and_approval
     for job in ed.jobs(store, store.load(run["run_id"])):
         assert job["status"] == "completed"
         prompt = json.loads(store.read(job["prompt_sha256"]))
-        assert json.loads(prompt[1]["content"])["weekly_context"] == w
+        sent = json.loads(prompt[1]["content"])
+        # The full history is in the run record. The model gets the cycle only, once.
+        assert sent["weekly_context"] == {"cycle": w["cycle"]}
+        assert "weekly_context" not in sent["reporting_window"]
+        assert run["question"]["weekly_context"] == w
     recall_model = provider([scope()])
     record = recall.check(store, run["run_id"], recall_model)
     held = next(r for r in fresh if "freshC" in r["url"])["document_id"]
