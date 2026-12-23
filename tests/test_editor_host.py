@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -377,7 +378,6 @@ def test_database_connection_enforces_tls_and_timeouts(monkeypatch: pytest.Monke
         dbname="weekly",
         user="editor",
         password="synthetic@password",
-        service="",
         autocommit=True,
         sslmode="verify-full",
         sslrootcert="/etc/ssl/certs/ca-certificates.crt",
@@ -390,6 +390,25 @@ def test_database_connection_enforces_tls_and_timeouts(monkeypatch: pytest.Monke
     with pytest.raises(ValueError, match="editor_database_tls_required"):
         factory()
     connection.close.assert_called_once()
+
+
+def test_real_driver_reaches_the_network_without_a_service_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty libpq service name made every connection fail before the network."""
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("PGSERVICE", "PGSERVICEFILE"):
+        monkeypatch.delenv(name, raising=False)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    connect = psycopg.connect
+    monkeypatch.setattr(
+        psycopg, "connect", lambda **kw: connect(**{**kw, "host": "127.0.0.1", "port": port})
+    )
+    with pytest.raises(psycopg.OperationalError, match="(?i)connection refused"):
+        editor_host._connection_factory(db_env())()
 
 
 def test_validation_only_opens_no_database_or_listener(

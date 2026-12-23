@@ -166,6 +166,49 @@ def test_find_friday_collection_rejects_registry_conflict(tmp_path: Path) -> Non
     assert conflict.value.code == "weekly_lineage"
 
 
+def test_named_repair_replaces_only_its_own_cycle_and_never_collects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbid_send(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Repair lookup attempted HTTP")
+
+    monkeypatch.setattr(httpx.Client, "send", forbid_send)
+    registry = Registry(schema_version="signal-registry-3", sources=[source()])
+    stream = "synthetic-weekly"
+    context = cycle(NOW, stream)
+    repair = f"repair:{context['cycle_id']}:who-1"
+
+    def stored(name: str, status: str | None) -> CollectionStorage:
+        return stored_weekly_storage(
+            tmp_path / name,
+            registry,
+            {**context, "cycle_id": repair},
+            collection_status=status,
+            dataset_status="ready" if status == "completed" else None,
+        )
+
+    ready = stored("ready", "completed")
+    # The original lookup does not see the repair unless the operator names it.
+    assert find_friday_collection(ready, registry, now=NOW, stream_id=stream) is None
+    found = find_friday_collection(
+        ready, registry, now=NOW, stream_id=stream, collection_operation=repair
+    )
+    assert found is not None and found["status"] == "ready"
+    used = run_friday(ready, registry, now=NOW, stream_id=stream, collection_operation=repair)
+    assert used == {**found, "weekly_cycle": context}
+    for storage, operation in (
+        (stored("missing", None), repair),
+        (stored("running", "running"), repair),
+        (ready, context["cycle_id"]),
+        (ready, "repair:weekly-v2:synthetic-weekly:2020-01-03:who-1"),
+        (ready, f"{repair}:extra"),
+        (ready, f"repair:{context['cycle_id']}:"),
+    ):
+        with pytest.raises(IngestionError) as refused:
+            run_friday(storage, registry, now=NOW, stream_id=stream, collection_operation=operation)
+        assert refused.value.code == "weekly_lineage"
+
+
 def test_cloud_registry_only_disables_moh_portal() -> None:
     config = Path(__file__).resolve().parents[1] / "config"
     main_bytes = (config / "signal_sources.json").read_bytes()

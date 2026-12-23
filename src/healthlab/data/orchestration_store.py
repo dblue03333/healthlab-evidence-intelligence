@@ -34,8 +34,8 @@ class DurableRunStore(RunStore):
             self.snapshot["objects"] = list(
                 dict.fromkeys([*self.snapshot["objects"], *incident_refs])
             )
-        for ref in self.snapshot["objects"]:
-            super().put(journal.read(ref))
+        for content in journal.read_many(self.snapshot["objects"]).values():
+            super().put(content)
         for run_id, run in self.snapshot["runs"].items():
             self._local(run)
             if run_id != run["run_id"]:

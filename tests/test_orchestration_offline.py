@@ -19,6 +19,7 @@ from healthlab.data.orchestration_journal import Journal, OrchestrationError
 from healthlab.data.orchestration_provider import BudgetedProvider
 from healthlab.data.orchestration_runtime import main
 from healthlab.data.weekly_context import cycle, digest
+from healthlab.models import IngestionError
 from healthlab.provider import Completion, FakeProvider
 from healthlab.signal.contracts import Registry
 from healthlab.signal.storage import CollectionStorage
@@ -284,6 +285,7 @@ def budget_journal(monkeypatch: pytest.MonkeyPatch) -> Journal:
     journal = Journal(connection, "synthetic", "weekly")
     monkeypatch.setattr(journal, "fence", Mock())
     monkeypatch.setattr(journal, "put", Mock(return_value="receipt"))
+    monkeypatch.setattr(journal, "save", Mock())
     journal.data = {
         "expires_at": time.time() + 3600,
         "pins": {
@@ -432,12 +434,12 @@ def test_fpt_split_pins_enforce_reservation_and_cap(tmp_path: Path) -> None:
     pins = json.loads(path.read_bytes())
     now = datetime.fromisoformat(pins["cutoff"])
     pins["pricing"].update(id=FPT_PRICE_ID, cost_units_per_million_tokens=1_200_000)
-    pins["limits"].update(cost=500_000, request_tokens=65_536, request_cost=78_644)
+    pins["limits"].update(cost=1_000_000, request_tokens=65_536, request_cost=78_644)
     pins["main_provider"].update(provider="fpt", model="DeepSeek-V4.1-Flash")
     pins["recall_provider"].update(provider="fpt", model="GLM-5.3-Flash")
     assert orchestration.validate_request(pins, now) == pins
     for section, key, value in (
-        ("limits", "cost", 500_001),
+        ("limits", "cost", 1_000_001),
         ("limits", "request_cost", 78_643),
         ("pricing", "cost_units_per_million_tokens", 1_199_999),
         ("main_provider", "model", "unpriced"),
@@ -446,3 +448,197 @@ def test_fpt_split_pins_enforce_reservation_and_cap(tmp_path: Path) -> None:
         invalid = {**pins, section: {**pins[section], key: value}}
         with pytest.raises(OrchestrationError, match="request_invalid"):
             orchestration.validate_request(invalid, now)
+
+
+SCHEMA: JsonObject = {"type": "object", "additionalProperties": False}
+
+
+@pytest.mark.parametrize("code", ["provider_not_sent", "provider_quota_or_rate"])
+def test_unprocessed_request_is_resent_under_one_reservation(
+    budget_journal: Journal, code: str
+) -> None:
+    provider = FakeProvider(
+        [
+            IngestionError(code, "synthetic"),
+            Completion("{}", "fake-test", "stop", {"total_tokens": 10}),
+        ]
+    )
+    waits: list[float] = []
+    model = BudgetedProvider(budget_journal, provider, "main", sleep=waits.append)
+    model.complete_json([], lambda *_: None, schema=SCHEMA)
+    assert waits == [5] and provider.calls == 2
+    assert [r[1] for r in budget_journal.attempts()] == ["completed"]
+    assert "recoveries" not in budget_journal.data
+
+
+@pytest.mark.parametrize(
+    ("code", "tries"),
+    [("provider_not_sent", 3), ("provider_quota_or_rate", 3), ("provider_auth", 1)],
+)
+def test_unprocessed_request_never_blocks_the_next_run(
+    budget_journal: Journal, code: str, tries: int
+) -> None:
+    provider = FakeProvider(
+        [IngestionError(code, "synthetic")] * tries
+        + [Completion("{}", "fake-test", "stop", {"total_tokens": 10})]
+    )
+    model = BudgetedProvider(budget_journal, provider, "main", sleep=lambda _: None)
+    with pytest.raises(OrchestrationError, match=f"^orchestration_{code}$"):
+        model.complete_json([], lambda *_: None, schema=SCHEMA)
+    assert provider.calls == tries
+    assert [r[1:] for r in budget_journal.attempts()] == [("completed", "receipt", 1, 1)]
+    # The same request gets a new attempt. The old one stays for the audit.
+    model.complete_json([], lambda *_: None, schema=SCHEMA)
+    assert len(budget_journal.attempts()) == 2
+    assert [r["kind"] for r in budget_journal.data["recoveries"]] == ["not_sent"]
+
+
+@pytest.mark.parametrize(
+    "code", ["provider_timeout", "provider_transport", "provider_http", "provider_envelope"]
+)
+def test_unknown_result_is_never_resent_automatically(budget_journal: Journal, code: str) -> None:
+    provider = FakeProvider([IngestionError(code, "synthetic")])
+    model = BudgetedProvider(budget_journal, provider, "main", sleep=lambda _: None)
+    with pytest.raises(IngestionError):
+        model.complete_json([], lambda *_: None, schema=SCHEMA)
+    with pytest.raises(OrchestrationError, match="reconciliation_required"):
+        model.complete_json([], lambda *_: None, schema=SCHEMA)
+    assert provider.calls == 1
+    assert budget_journal.attempts()[0][1:] == ("started", None, 500_000, 5)
+
+
+def test_operator_recovery_keeps_the_full_charge_and_cannot_repeat(
+    budget_journal: Journal,
+) -> None:
+    provider = FakeProvider(
+        [
+            IngestionError("provider_timeout", "synthetic"),
+            Completion("{}", "fake-test", "stop", {"total_tokens": 10}),
+        ]
+    )
+    model = BudgetedProvider(budget_journal, provider, "main", sleep=lambda _: None)
+    with pytest.raises(IngestionError):
+        model.complete_json([], lambda *_: None, schema=SCHEMA)
+    attempt = budget_journal.attempts()[0][0]
+    retire = {"reason": "synthetic check", "actor": "operator"}
+    with pytest.raises(OrchestrationError, match="recovery_invalid"):
+        budget_journal.supersede(attempt, kind="invalid_answer", **retire)
+    budget_journal.supersede(attempt, kind="unknown", **retire)
+    with pytest.raises(OrchestrationError, match="recovery_invalid"):
+        budget_journal.supersede(attempt, kind="unknown", **retire)
+    model.complete_json([], lambda *_: None, schema=SCHEMA)
+    charges = {r[0]: r[3:] for r in budget_journal.attempts()}
+    assert charges[attempt] == (500_000, 5) and len(charges) == 2
+
+
+def test_unexpected_model_is_settled_in_full_and_stays_blocked(budget_journal: Journal) -> None:
+    from healthlab.data.orchestration_provider import FPT_PRICE_ID
+
+    pins = budget_journal.data["pins"]
+    pins["pricing"] = {"id": FPT_PRICE_ID, "cost_units_per_million_tokens": 1_200_000}
+    pins["limits"].update(cost=500_000, request_tokens=65_536, request_cost=78_644)
+    receipt = {"content": "{}", "actual_model": "other", "finish_reason": "stop", "usage": {}}
+    provider = Mock()
+    provider.identity.return_value = {"model": "GLM-5.3-Flash", "max_tokens": 16_384}
+    provider.complete_json.return_value = Completion(**receipt)
+    budget_journal.read = Mock(return_value=json.dumps(receipt).encode())
+    model = BudgetedProvider(budget_journal, provider, "recall")
+    for _ in range(2):
+        with pytest.raises(OrchestrationError, match="^orchestration_provider_model_mismatch$"):
+            model.complete_json([], lambda *_: None, schema={})
+    provider.complete_json.assert_called_once()
+    assert budget_journal.attempts()[0][1:] == ("completed", "receipt", 65_536, 78_644)
+
+
+def test_connection_failure_is_known_as_not_sent() -> None:
+    import httpx
+
+    from healthlab.config import FPTSettings
+    from healthlab.provider import FPTProvider, stops_batch
+
+    assert stops_batch("orchestration_budget_exceeded") and stops_batch("provider_not_sent")
+    assert not stops_batch("ValueError") and not stops_batch("provider_timeout")
+    for error, code in (
+        (httpx.ConnectError("x"), "provider_not_sent"),
+        (httpx.ConnectTimeout("x"), "provider_not_sent"),
+        (httpx.ReadTimeout("x"), "provider_timeout"),
+        (httpx.ReadError("x"), "provider_transport"),
+    ):
+
+        def fail(_request: httpx.Request, error: Exception = error) -> httpx.Response:
+            raise error
+
+        with httpx.Client(transport=httpx.MockTransport(fail)) as client:
+            provider = FPTProvider(
+                FPTSettings(_env_file=None, api_key="fixture-secret"), client=client
+            )
+            with pytest.raises(IngestionError) as caught:
+                provider.complete_json(
+                    [{"role": "user", "content": "x"}], lambda *_: None, schema=SCHEMA
+                )
+        assert caught.value.code == code
+
+
+def test_one_unusable_article_is_withheld_and_visible() -> None:
+    from healthlab.data.weekly_context import eligibility, withheld
+    from healthlab.editorial.contracts import MAX_BODY_CHARS
+
+    window = cycle(NOW, "synthetic-weekly")
+    day = window["capture_window"]["maxdate"]
+    records = [
+        {"document_id": name, "source_id": "s", "publication_date": day, "body": body}
+        for name, body in (
+            ("empty", ""),
+            ("long", "x" * (MAX_BODY_CHARS + 1)),
+            ("missing", None),
+            ("ok", "x" * MAX_BODY_CHARS),
+        )
+    ]
+    history: JsonObject = {
+        "schema_version": "healthlab-weekly-history-1",
+        "stream_id": "synthetic-weekly",
+        "revision": 0,
+        "admissions": [],
+    }
+    value = eligibility(window, history, digest(history), "d" * 64, records)
+    assert value["document_ids"] == ["ok"]
+    assert [(r["document_id"], r["reason"]) for r in withheld(value, records)] == [
+        ("empty", "body_missing"),
+        ("long", "body_too_long"),
+        ("missing", "body_missing"),
+    ]
+
+
+def test_admin_error_exposes_only_known_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = orchestration.NodeAdmin(tmp_path, "postgresql://synthetic-never-connected/db")
+    for error, code in (
+        ("invalid_roster", "orchestration_admin_invalid_roster"),
+        ("private text", "orchestration_admin_failed"),
+    ):
+        monkeypatch.setattr(
+            orchestration.subprocess,
+            "run",
+            lambda *_a, error=error, **_k: Mock(returncode=1, stdout=json.dumps({"error": error})),
+        )
+        with pytest.raises(OrchestrationError, match=f"^{code}$"):
+            admin("preflight", {}, Mock(stream="s", epoch=1, pid=1))
+
+
+@pytest.mark.parametrize("role", ["classify", "scope", "review"])
+def test_longest_allowed_article_fits_the_recommended_request_limit(role: str) -> None:
+    """One article must never stop the week because its request is too large to reserve."""
+    from healthlab.data.weekly_context import canonical
+    from healthlab.editorial.contracts import MAX_BODY_CHARS, WEEKLY_VERSION
+    from healthlab.editorial.prompts import messages
+    from tests.test_editorial import WINDOW, proposal, row
+
+    # A date in every sentence is the worst case: each one adds a date candidate.
+    sentence = "Ngày 10/10/2026, Bộ Y tế đề xuất mở rộng phục hồi chức năng cho người cao tuổi. "
+    article = row((sentence * MAX_BODY_CHARS)[:MAX_BODY_CHARS])
+    prompt, schema = messages(
+        role, article, WINDOW, proposal() if role == "review" else None, version=WEEKLY_VERSION
+    )
+    size = len(canonical([prompt, schema.model_json_schema()])) + 16_384 + 512
+    assert size <= 131_072

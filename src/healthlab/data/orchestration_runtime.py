@@ -54,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Never collect; wait for a stored weekly collection",
     )
     parser.add_argument("--alternate-stream")
+    parser.add_argument(
+        "--collection-operation",
+        help="Use this finished repair of the same week instead of its original collection",
+    )
     args = parser.parse_args(argv)
     try:
         now = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
@@ -72,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                 now=now,
                 stream_id=pins["stream"],
                 cutoff=datetime.fromisoformat(pins["cutoff"]),
+                collection_operation=args.collection_operation,
             )
             if collection is None or collection["status"] != "ready":
                 code = (
@@ -112,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
                         now=now,
                         stream_id=request["stream"],
                         cutoff=datetime.fromisoformat(request["cutoff"]),
+                        collection_operation=args.collection_operation,
                     )
                     local = RunStore(workspace / "capture")
                     for ref in verify_objects(storage, result["dataset_id"]):

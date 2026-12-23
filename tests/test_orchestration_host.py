@@ -59,3 +59,42 @@ def test_success_not_acknowledged_until_cleanup(monkeypatch, caplog, failure):
     assert statuses == ["503 Service Unavailable"]
     assert json.loads(body) == {"status": "editorial_bridge_unavailable"}
     assert SENTINEL not in caplog.text
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_only_a_claim_that_never_started_is_reported_as_busy(monkeypatch, late):
+    class Journal:
+        def __init__(self, *_):
+            self.data = {"state": "complete", "issue_id": "a" * 32}
+
+        @contextmanager
+        def claim(self, *_):
+            if not late:
+                raise host.OrchestrationError("orchestration_busy")
+            yield
+            raise host.OrchestrationError("orchestration_busy")
+
+    class Native:
+        def __init__(self, *_, **__):
+            pass
+
+        def __call__(self, environ, start_response):
+            start_response("200 OK", [])
+            return [b"{}"]
+
+    @contextmanager
+    def connection():
+        yield None
+
+    monkeypatch.setattr(host, "Journal", Journal)
+    monkeypatch.setattr(host, "EditorialBridge", Native)
+    app = host.bridge_application(connection, PINS, secret=b"S" * 32, audience="synthetic")
+    statuses = []
+    body = json.loads(b"".join(app({}, lambda status, _: statuses.append(status))))
+    if late:
+        assert (statuses, body) == (
+            ["503 Service Unavailable"],
+            {"status": "editorial_bridge_unavailable"},
+        )
+    else:
+        assert (statuses, body) == (["409 Conflict"], {"status": "editor_busy"})

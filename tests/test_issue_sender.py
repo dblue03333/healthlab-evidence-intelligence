@@ -147,6 +147,9 @@ class ClaimedMemoryJournal:
             raise OrchestrationError("orchestration_object_missing_or_corrupt")
         return raw
 
+    def read_many(self, refs) -> dict[str, bytes]:
+        return {ref: self.read(ref) for ref in refs}
+
     def put(self, raw: bytes) -> str:
         ref = hashlib.sha256(raw).hexdigest()
         self.staged[ref] = raw

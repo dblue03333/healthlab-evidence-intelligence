@@ -757,7 +757,7 @@ def test_owner_sender_checkpoints_against_owned_postgres(context, tmp_path, monk
         assert pending["receipt"][:2] == ("draft_ready", "pending")
         pending["backup"] = backup(observer)
         assert invoke(send_args, denied) == (5, {"status": "sender_busy"})
-        assert signed() == (503, {"status": "editorial_bridge_unavailable"})
+        assert signed() == (409, {"status": "editor_busy"})
         other_op = c["operation"].replace("12-11", "12-18")
         with pytest.raises(OrchestrationError, match="orchestration_busy"):
             with Journal(observer, c["stream"], other_op).claim(c["request"]):
@@ -919,3 +919,194 @@ def test_late_scheduler_cannot_dispatch_after_main(
     with pytest.raises(OrchestrationError, match="route_conflict"):
         tick()
     assert dispatched == [streams["main"]]
+
+
+def _recover(c, *extra, monkeypatch, capsys):
+    """Run the operator command exactly as an operator does."""
+    from healthlab.data import orchestration_recovery
+
+    monkeypatch.setenv("HEALTHLAB_ORCHESTRATION_DATABASE_URL", c["dsn"])
+    capsys.readouterr()
+    code = orchestration_recovery.main(
+        ["--stream", c["stream"], "--operation", c["operation"], *extra]
+    )
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_operator_releases_an_unknown_call_and_the_week_completes(context, monkeypatch, capsys):
+    c = context
+    good = list(c["main"].completions)
+    c["main"].completions = iter([RuntimeError("SYNTHETIC_SENSITIVE_DO_NOT_LOG"), *good])
+    with pytest.raises(OrchestrationError, match="reconciliation_required"):
+        c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    code, seen = _recover(c, monkeypatch=monkeypatch, capsys=capsys)
+    assert code == 0 and seen["status"] == "validated_only"
+    (found,) = seen["candidates"]
+    assert found["kind"] == "unknown"
+    # Looking changes nothing: the week is still blocked.
+    with pytest.raises(OrchestrationError, match="reconciliation_required"):
+        c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    chosen = ("--attempt", found["attempt_id"], "--actor", "synthetic", "--reason", "timeout")
+    assert _recover(c, *chosen, "--execute", monkeypatch=monkeypatch, capsys=capsys)[1][
+        "status"
+    ] == ("recovered")
+    repeated = _recover(c, *chosen, "--execute", monkeypatch=monkeypatch, capsys=capsys)
+    assert repeated == (
+        1,
+        {"status": "blocked", "error_code": "orchestration_recovery_invalid"},
+    )
+    shutil.rmtree(c["cache"])
+    result = c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert result["status"] == "complete" and result["recovered_attempts"] == 1
+    # The uncertain call stays in the ledger at its full reservation.
+    assert result["model_attempts"] == 9 and result["unknown_attempts"] == 0
+    assert result["reserved_tokens"] >= c["request"]["limits"]["request_tokens"]
+
+
+@pytest.mark.parametrize("role", ["classify", "recall"])
+def test_operator_retires_an_invalid_answer_without_paying_twice_for_the_rest(
+    context, role, monkeypatch, capsys
+):
+    c = context
+    provider = c["main"] if role == "classify" else c["recall"]
+    good = list(provider.completions)
+    bad = Completion('{"synthetic": "wrong shape"}', "fake-test", "stop", {"total_tokens": 10})
+    provider.completions = iter([bad, *good[1:3], good[0], *good[3:]])
+    with pytest.raises(OrchestrationError):
+        c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    before = c["main"].calls + c["recall"].calls
+    # Without the operator, the same answer is never bought again.
+    with pytest.raises(OrchestrationError):
+        c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert c["main"].calls + c["recall"].calls == before
+    (found,) = _recover(c, monkeypatch=monkeypatch, capsys=capsys)[1]["candidates"]
+    assert (found["kind"], found["role"]) == ("invalid_answer", role)
+    code, _ = _recover(
+        c,
+        *("--attempt", found["attempt_id"], "--actor", "synthetic", "--reason", "bad shape"),
+        "--execute",
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert code == 0
+    result = c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert result["status"] == "complete" and result["model_attempts"] == 9
+    assert c["main"].calls + c["recall"].calls == 9
+
+
+def test_a_request_the_provider_refused_is_sent_again_by_the_next_run(context):
+    from healthlab.models import IngestionError
+
+    c = context
+    good = list(c["main"].completions)
+    c["main"].completions = iter([IngestionError("provider_auth", "synthetic"), *good])
+    with pytest.raises(OrchestrationError, match="orchestration_provider_auth"):
+        c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert c["main"].calls == 1
+    result = c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert result["status"] == "complete" and result["recovered_attempts"] == 1
+    assert c["main"].calls == 8
+
+
+def test_one_unusable_article_does_not_stop_the_week(context, monkeypatch):
+    from healthlab.data import weekly_context
+
+    c = context
+    lost = next(r["document_id"] for r in c["records"] if "freshC" in r["url"])
+    monkeypatch.setattr(
+        weekly_context,
+        "withheld_reason",
+        lambda record: "body_too_long" if record["document_id"] == lost else None,
+    )
+    good = list(c["main"].completions)
+    position = sorted(r["document_id"] for r in c["records"]).index(lost)
+    # Two classifications and two scope reviews remain, then the draft.
+    c["main"].completions = iter([*good[:position], *good[position + 1 : 5], good[6]])
+    result = c["coordinator"]().run(c["request"], c["cache"], now=NOW)
+    assert result["status"] == "complete" and c["main"].calls == 5 and c["recall"].calls == 0
+    (left_out,) = result["withheld_articles"]
+    assert (left_out["document_id"], left_out["reason"]) == (lost, "body_too_long")
+    shown = (
+        c["connection"]
+        .execute(
+            "SELECT document_id FROM healthlab_review.review_items WHERE round_id=%s",
+            (result["round_id"],),
+        )
+        .fetchall()
+    )
+    assert len(shown) == 2 and (lost,) not in shown
+
+
+def test_many_objects_are_read_in_one_verified_query(context):
+    c = context
+    journal = c["coordinator"]().j
+    with journal.claim(c["request"]):
+        values = [f"object {n}".encode() for n in range(50)]
+        refs = [journal.put(v) for v in values]
+        assert journal.read_many([*refs, refs[0]]) == dict(zip(refs, values, strict=True))
+        with pytest.raises(OrchestrationError):
+            journal.read_many([*refs, "f" * 64])
+
+
+def test_weekly_watch_reads_the_real_schema_and_changes_nothing(context, monkeypatch, capsys):
+    from healthlab.data import weekly_watch
+
+    c, stream = context["connection"], context["stream"]
+    dead = "synthetic-" + uuid4().hex
+    other = f"weekly-v2:{dead}:2026-12-04"
+    streams = [stream, "never-ran"]
+    later = datetime.fromisoformat("2026-12-12T12:00:00+07:00")
+
+    def found(now=later, names=streams):
+        rows = weekly_watch.problems(
+            weekly_watch.read(c, names, now), names, now, grace_hours=19, due_hours=48
+        )
+        mine = {stream, dead, round_id}
+        return [
+            p
+            for p in rows
+            if p.get("stream", stream) in mine and p.get("round_id", round_id) in mine
+        ]
+
+    round_id = None
+    assert [p["code"] for p in found()] == ["weekly_run_missing"]
+    result = context["coordinator"]().run(context["request"], context["cache"], now=NOW)
+    assert result["status"] == "complete"
+    round_id = c.execute(
+        "SELECT i.round_id::text FROM healthlab_review.review_round_issues i "
+        "JOIN healthlab_orchestration.operations o ON o.data->>'issue_id'=i.issue_id "
+        "WHERE o.stream_id=%s",
+        (stream,),
+    ).fetchone()[0]
+    assert found(datetime.fromisoformat("2026-12-11T17:59:00+07:00")) == []
+    soon = found()
+    assert [p["code"] for p in soon] == ["review_due_soon"]
+    assert soon[0]["missing"] > 0
+    assert soon[0]["due_at"] == "2026-12-13T18:00+07:00"
+    late = datetime.fromisoformat("2026-12-13T18:00:00+07:00")
+    assert [p["code"] for p in found(late)] == ["review_overdue"]
+
+    import psycopg
+
+    # A live process holds the stream lock. A crashed one leaves the call and no lock.
+    with psycopg.connect(context["dsn"], autocommit=True) as worker:
+        journal = Journal(worker, dead, other)
+        limits = context["request"]["limits"]
+        with journal.claim({"cutoff": "2026-12-04T17:00:00+07:00", "limits": limits}):
+            with worker.transaction():
+                journal.fence()
+                assert journal.reserve("f" * 64, limits) is None
+            assert "ai_call_unknown" not in [p["code"] for p in found()]
+        unknown = [p for p in found() if p["code"] == "ai_call_unknown"]
+        assert unknown == [
+            {"code": "ai_call_unknown", "stream": dead, "operation_id": other, "attempts": 1}
+        ]
+
+    before = backup(c)
+    monkeypatch.setenv("HEALTHLAB_ORCHESTRATION_DATABASE_URL", context["dsn"])
+    assert weekly_watch.main(["--stream", stream]) == 1
+    printed = capsys.readouterr()
+    report = json.loads(printed.out)
+    assert report["status"] == "attention"
+    assert "@example.test" not in printed.out + printed.err
+    assert backup(c) == before

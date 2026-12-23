@@ -112,6 +112,49 @@ def validate_history(history: dict[str, Any], stream_id: str, expected_hash: str
     return consumed
 
 
+def withheld_reason(record: dict[str, Any]) -> str | None:
+    """Why one article cannot be reviewed. The rest of the week continues without it."""
+    from healthlab.editorial.contracts import MAX_BODY_CHARS
+
+    body = record.get("body")
+    if not body:
+        return "body_missing"
+    return "body_too_long" if len(body) > MAX_BODY_CHARS else None
+
+
+def _fresh(
+    capture: dict[str, Any], consumed: set[str], records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in records
+        if r["document_id"] not in consumed
+        and capture["mindate"]
+        <= (r.get("selection_date") or r.get("publication_date") or "")
+        <= capture["maxdate"]
+    ]
+
+
+def withheld(value: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """List fresh articles that eligibility left out, so an operator can see each one."""
+    consumed = validate_history(
+        value["history"], value["cycle"]["stream_id"], value["history_sha256"]
+    )
+    return [
+        {
+            "document_id": r["document_id"],
+            "source_id": r.get("source_id"),
+            "reason": reason,
+            "characters": len(r.get("body") or ""),
+        }
+        for r in sorted(
+            _fresh(value["cycle"]["capture_window"], consumed, records),
+            key=lambda r: r["document_id"],
+        )
+        if (reason := withheld_reason(r))
+    ]
+
+
 def eligibility(
     cycle_value: dict[str, Any],
     history: dict[str, Any],
@@ -123,14 +166,10 @@ def eligibility(
     consumed = validate_history(history, cycle_value["stream_id"], history_sha256)
     if not DIGEST.fullmatch(dataset_id) or len({r["document_id"] for r in records}) != len(records):
         raise ValueError("invalid_weekly_input")
-    capture = cycle_value["capture_window"]
     ids = sorted(
         r["document_id"]
-        for r in records
-        if r["document_id"] not in consumed
-        and capture["mindate"]
-        <= (r.get("selection_date") or r.get("publication_date") or "")
-        <= capture["maxdate"]
+        for r in _fresh(cycle_value["capture_window"], consumed, records)
+        if withheld_reason(r) is None
     )
     return {
         "schema_version": "healthlab-weekly-eligibility-1",

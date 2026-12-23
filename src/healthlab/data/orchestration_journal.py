@@ -3,19 +3,27 @@
 import base64
 import hashlib
 import json
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from healthlab.common import utc_now
 from healthlab.data.weekly_context import canonical, digest
 
 SCHEMA = Path(__file__).with_name("orchestration_schema.sql")
 BACKUP_VERSION = "healthlab-orchestration-backup-1"
 TABLES = ("streams", "operations", "objects", "attempts")
+ABANDONED_VERSION = "healthlab-abandoned-attempt-1"
+READ_BATCH = 50
 
 
 class OrchestrationError(ValueError):
     """Only this stable code may cross the CLI/status boundary."""
+
+    @property
+    def code(self) -> str:
+        return str(self)
 
 
 class Journal:
@@ -64,10 +72,15 @@ class Journal:
                     "owner_pid=pg_backend_pid() RETURNING epoch,owner_pid",
                     (self.stream, self.key),
                 ).fetchone()
-                if c.execute(
-                    "SELECT 1 FROM healthlab_orchestration.attempts WHERE stream_id=%s AND operation_id<>%s AND status='started' LIMIT 1",
-                    (self.stream, self.operation),
-                ).fetchone():
+                # Opening a stored operation (editor, sender, recovery) dispatches no model
+                # call, so another week's unknown attempt must not lock it out.
+                if (
+                    not existing_only
+                    and c.execute(
+                        "SELECT 1 FROM healthlab_orchestration.attempts WHERE stream_id=%s AND operation_id<>%s AND status='started' LIMIT 1",
+                        (self.stream, self.operation),
+                    ).fetchone()
+                ):
                     raise OrchestrationError("orchestration_reconciliation_required")
                 if not existing_only:
                     c.execute(
@@ -153,12 +166,79 @@ class Journal:
             raise OrchestrationError("orchestration_object_missing_or_corrupt")
         return bytes(row[0])
 
+    def read_many(self, refs: Iterable[str]) -> dict[str, bytes]:
+        """Read verified objects in bounded batches instead of one round trip each."""
+        wanted = list(dict.fromkeys(refs))
+        found: dict[str, bytes] = {}
+        for start in range(0, len(wanted), READ_BATCH):
+            rows = self.connection.execute(
+                "SELECT sha256,content FROM healthlab_orchestration.objects WHERE sha256=ANY(%s)",
+                (wanted[start : start + READ_BATCH],),
+            ).fetchall()
+            for ref, content in rows:
+                if hashlib.sha256(bytes(content)).hexdigest() != ref:
+                    raise OrchestrationError("orchestration_object_missing_or_corrupt")
+                found[ref] = bytes(content)
+        if len(found) != len(wanted):
+            raise OrchestrationError("orchestration_object_missing_or_corrupt")
+        return found
+
     def attempts(self) -> list[Any]:
         return self.connection.execute(
             "SELECT attempt_id,status,result_sha256,reserved_tokens,reserved_cost "
             "FROM healthlab_orchestration.attempts WHERE stream_id=%s AND operation_id=%s",
             (self.stream, self.operation),
         ).fetchall()
+
+    def current_attempt(self, base: str) -> str:
+        """Follow recorded recoveries from the request digest to the attempt now in use."""
+        superseded = {r["attempt_id"] for r in self.data.get("recoveries", [])}
+        current, generation = base, 0
+        while current in superseded:
+            generation += 1
+            current = digest([base, "retry", generation])
+        return current
+
+    def supersede(self, attempt: str, *, kind: str, reason: str, actor: str) -> None:
+        """Retire one attempt so the same request can be sent again.
+
+        The old row and receipt stay. An ``unknown`` attempt keeps its full reservation
+        because the provider may have charged it. ``not_sent`` is only for a request that
+        the provider certainly did not process.
+        """
+        if kind not in {"unknown", "invalid_answer", "not_sent"} or not reason or not actor:
+            raise OrchestrationError("orchestration_recovery_invalid")
+        with self.connection.transaction():
+            self.fence()
+            row = next((r for r in self.attempts() if r[0] == attempt), None)
+            recoveries = self.data.get("recoveries", [])
+            if (
+                row is None
+                or row[1] != ("completed" if kind == "invalid_answer" else "started")
+                or any(r["attempt_id"] == attempt for r in recoveries)
+            ):
+                raise OrchestrationError("orchestration_recovery_invalid")
+            entry = {
+                "attempt_id": attempt,
+                "kind": kind,
+                "reason": reason,
+                "actor": actor,
+                "at": utc_now(),
+            }
+            if kind == "invalid_answer":
+                answer = json.loads(self.read(row[2]))["content"]
+                entry["content_sha256"] = hashlib.sha256(answer.encode()).hexdigest()
+            else:
+                ref = self.put(canonical({"schema_version": ABANDONED_VERSION, **entry}))
+                tokens, cost = (1, 1) if kind == "not_sent" else (row[3], row[4])
+                self.connection.execute(
+                    "UPDATE healthlab_orchestration.attempts SET status='completed',"
+                    "result_sha256=%s,reserved_tokens=%s,reserved_cost=%s "
+                    "WHERE stream_id=%s AND operation_id=%s AND attempt_id=%s AND status='started'",
+                    (ref, tokens, cost, self.stream, self.operation, attempt),
+                )
+            self.data["recoveries"] = [*recoveries, entry]
+            self.save()
 
     def reserve(self, attempt: str, limits: dict[str, int]) -> str | None:
         with self.connection.transaction():

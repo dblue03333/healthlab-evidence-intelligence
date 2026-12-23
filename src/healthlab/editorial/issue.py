@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from dotenv import load_dotenv
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from healthlab.common import JsonObject, configure_logging, utc_now, write_text_atomic
 from healthlab.data.datasets import read_dataset
@@ -134,6 +134,21 @@ class IssueVersionConflict(ValueError):
     """Stable conflict type for trusted adapters; existing CLI ValueError handling applies."""
 
 
+class IssueRuleError(ValueError):
+    """An edit was refused before any write. The code is safe to show; the text is not."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _edited(content: JsonObject) -> "IssueDraft":
+    try:
+        return IssueDraft.model_validate(content)
+    except ValidationError as exc:
+        raise IssueRuleError("issue_fields_invalid", str(exc)) from exc
+
+
 def _claims(draft: EditorialDraft | IssueDraft) -> Iterator[DraftClaim | SideItem]:
     yield from (claim for section in draft.sections for claim in section.facts)
     yield from getattr(draft, "side_news", ())
@@ -168,11 +183,18 @@ def _check(draft: IssueDraft, evidence: list[JsonObject], records: JsonObject) -
     for e in evidence:
         row = records.get(e["document_id"])
         if row is None or row["body"][e["start"] : e["end"]] != e["quote"]:
-            raise ValueError("Evidence quote differs from the frozen article body")
+            raise IssueRuleError(
+                "evidence_quote_changed", "Evidence quote differs from the frozen article body"
+            )
     for claim in _claims(draft):
         if not set(claim.evidence_ids) <= by_id.keys():
-            raise ValueError("Claim cites evidence outside the pinned packet")
-    validate_weekly_claims(draft.model_dump(), evidence)
+            raise IssueRuleError(
+                "evidence_outside_issue", "Claim cites evidence outside the pinned packet"
+            )
+    try:
+        validate_weekly_claims(draft.model_dump(), evidence)
+    except ValueError as exc:
+        raise IssueRuleError(str(exc), str(exc)) from exc
     return by_id
 
 
@@ -317,10 +339,13 @@ def revise(
     with runner_lock(store.root):
         issue, _, _ = load_issue(store, issue_id)
         if issue.get("kind") == NO_RELEASE:
-            raise ValueError("A no-release digest is generated from the run and cannot be revised")
+            raise IssueRuleError(
+                "no_release_not_editable",
+                "A no-release digest is generated from the run and cannot be revised",
+            )
         if expected_version != issue["issue_sha256"]:
             raise IssueVersionConflict("Stale issue version; reload before editing")
-        draft = IssueDraft.model_validate(content)
+        draft = _edited(content)
         run, records = load(store, issue["editorial_run_id"])
         _check(draft, json.loads(store.read(issue["evidence_sha256"])), records)
         previous = issue["issue_sha256"]
@@ -348,7 +373,9 @@ def _promoted_fact_text(statement: str, row: JsonObject) -> str:
     if not supplement or not supplement["supplement"]:
         return statement
     if not supplement.get("publication_date") or not supplement.get("attribution"):
-        raise ValueError("weekly_supplement_publication_required")
+        raise IssueRuleError(
+            "weekly_supplement_publication_required", "weekly_supplement_publication_required"
+        )
     return f"{supplement['label']}. {supplement['attribution']}: {statement}"
 
 
@@ -371,10 +398,13 @@ def promote(
     creates a new version and clears any approval.
     """
     if (text is None) != (status is None):
-        raise ValueError("Give --text and --status together")
+        raise IssueRuleError("side_news_choice_invalid", "Give --text and --status together")
     if text is not None:
         if fact_indexes is not None:
-            raise ValueError("Choose either classifier facts or your own text, not both")
+            raise IssueRuleError(
+                "side_news_choice_invalid",
+                "Choose either classifier facts or your own text, not both",
+            )
         return _promote_recalled(
             store,
             issue_id,
@@ -387,28 +417,36 @@ def promote(
     with runner_lock(store.root):
         issue, draft, by_id = load_issue(store, issue_id)
         if issue.get("kind") == NO_RELEASE:
-            raise ValueError("Side news can only be added to an issue with a draft")
+            raise IssueRuleError(
+                "no_release_not_editable", "Side news can only be added to an issue with a draft"
+            )
         if expected_version != issue["issue_sha256"]:
             raise IssueVersionConflict("Stale issue version; reload before editing")
         if any(e["document_id"] == document_id for e in by_id.values()):
-            raise ValueError("This article is already in the issue")
+            raise IssueRuleError("article_already_in_issue", "This article is already in the issue")
         packet = evidence_packet(store, issue["editorial_run_id"])
         article = next((a for a in packet["articles"] if a["document_id"] == document_id), None)
         if article is None:
-            raise ValueError("Article is not in this editorial run")
+            raise IssueRuleError("article_not_in_run", "Article is not in this editorial run")
         if article["eligible_for_unapproved_draft"]:
-            raise ValueError("Article passed the gates; its facts are already draft evidence")
+            raise IssueRuleError(
+                "article_already_evidence",
+                "Article passed the gates; its facts are already draft evidence",
+            )
         facts = article["proposal"].get("resolved_facts") or []
         if not facts:
-            raise ValueError(
+            raise IssueRuleError(
+                "article_facts_missing",
                 "Article has no classifier facts; if the recall check flagged it, "
-                "write your own sentence with --text and --status"
+                "write your own sentence with --text and --status",
             )
         indexes = list(range(len(facts))) if fact_indexes is None else list(fact_indexes)
         if not indexes or len(set(indexes)) != len(indexes):
-            raise ValueError("Choose at least one fact, each once")
+            raise IssueRuleError("side_news_choice_invalid", "Choose at least one fact, each once")
         if not all(0 <= i < len(facts) for i in indexes):
-            raise ValueError(f"Article has facts 0..{len(facts) - 1}")
+            raise IssueRuleError(
+                "side_news_choice_invalid", f"Article has facts 0..{len(facts) - 1}"
+            )
         run, records = load(store, issue["editorial_run_id"])
         row = records[document_id]
         evidence = json.loads(store.read(issue["evidence_sha256"]))
@@ -449,7 +487,7 @@ def promote(
                     "evidence_ids": [f"S{n}"],
                 }
             )
-        new = IssueDraft.model_validate(content)
+        new = _edited(content)
         _check(new, evidence, records)
         previous = issue["issue_sha256"]
         issue["evidence_sha256"] = store.put(json_bytes(evidence))
@@ -482,19 +520,26 @@ def _promote_recalled(
     gateway=None,
 ) -> JsonObject:
     if status not in STATUS:
-        raise ValueError(f"Status must be one of: {', '.join(STATUS)}")
+        raise IssueRuleError(
+            "side_news_choice_invalid", f"Status must be one of: {', '.join(STATUS)}"
+        )
     with runner_lock(store.root):
         issue, draft, by_id = load_issue(store, issue_id)
         if issue.get("kind") == NO_RELEASE:
-            raise ValueError("Side news can only be added to an issue with a draft")
+            raise IssueRuleError(
+                "no_release_not_editable", "Side news can only be added to an issue with a draft"
+            )
         if expected_version != issue["issue_sha256"]:
             raise IssueVersionConflict("Stale issue version; reload before editing")
         if any(e["document_id"] == document_id for e in by_id.values()):
-            raise ValueError("This article is already in the issue")
+            raise IssueRuleError("article_already_in_issue", "This article is already in the issue")
         recall = recall_summary(store, issue["editorial_run_id"]) or {"flags": []}
         flag = next((f for f in recall["flags"] if f["document_id"] == document_id), None)
         if flag is None:
-            raise ValueError("Article is not flagged by the recall check; use its facts instead")
+            raise IssueRuleError(
+                "article_not_flagged",
+                "Article is not flagged by the recall check; use its facts instead",
+            )
         run, records = load(store, issue["editorial_run_id"])
         row = records[document_id]
         evidence = json.loads(store.read(issue["evidence_sha256"]))
@@ -527,7 +572,7 @@ def _promote_recalled(
             )
         content = draft.model_dump()
         content["side_news"].append({"text": text, "reported_status": status, "evidence_ids": ids})
-        new = IssueDraft.model_validate(content)
+        new = _edited(content)
         _check(new, evidence, records)
         previous = issue["issue_sha256"]
         issue["evidence_sha256"] = store.put(json_bytes(evidence))
@@ -626,13 +671,17 @@ def _approve(
             found = time_word_findings(draft)
             if found:
                 listed = "; ".join(f"{where}: «{word}»" for where, word in found)
-                raise ValueError(
-                    f"Draft uses relative time words ({listed}); fix them with revise first"
+                raise IssueRuleError(
+                    "relative_time_words",
+                    f"Draft uses relative time words ({listed}); fix them with revise first",
                 )
         if issue["dataset_status"] != "ready" or any(
             s["required"] and s["status"] != "completed" for s in issue["sources"]
         ):
-            raise ValueError("Required-source coverage is incomplete; issue cannot be approved")
+            raise IssueRuleError(
+                "source_coverage_incomplete",
+                "Required-source coverage is incomplete; issue cannot be approved",
+            )
         event: JsonObject = {
             "issue_id": issue_id,
             "issue_sha256": issue["issue_sha256"],
